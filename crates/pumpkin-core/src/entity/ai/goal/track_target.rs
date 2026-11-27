@@ -121,7 +121,10 @@ impl TrackTargetGoal {
             return false;
         }
 
-        // TODO: isInPositionTargetRange (isWithinHome in Java) check
+        // Vanilla `isWithinHome`: a mob tied to a home does not take targets outside of it.
+        if !mob_entity.is_in_position_target_range_pos(&target.get_entity().block_pos.load()) {
+            return false;
+        }
 
         if self.check_can_navigate {
             self.check_can_navigate_cooldown -= 1;

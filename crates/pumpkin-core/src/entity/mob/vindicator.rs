@@ -317,4 +317,37 @@ mod tests {
         assert_eq!(johnny_target, Some(cow.get_entity().entity_id));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn a_mob_with_a_home_tracks_no_target_outside_of_it() -> TestResult {
+        use crate::entity::ai::goal::track_target::TrackTargetGoal;
+        use crate::entity::ai::target_predicate::TargetPredicate;
+        use pumpkin_util::math::position::BlockPos;
+
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let cow = crate::entity::r#type::from_type(
+            &EntityType::COW,
+            Vector3::new(8.5, 64.0, 0.5),
+            &world,
+            uuid::Uuid::new_v4(),
+        );
+        world.spawn_entity(cow.clone());
+        let hunter = vindicator(&world);
+        let mut goal = TrackTargetGoal::with_default(false);
+        let predicate = TargetPredicate::create_non_attackable().ignore_visibility();
+        let mut tracks = || goal.can_track(&*hunter, Some(cow.as_ref()), &predicate);
+
+        let free = tracks();
+        hunter.mob_entity.set_home_to(BlockPos::new(0, 64, 0), 4);
+        let tied_down = tracks();
+        hunter.mob_entity.set_home_to(BlockPos::new(0, 64, 0), 12);
+        let wider_home = tracks();
+        world.level.shutdown().await;
+
+        assert!(free);
+        assert!(!tied_down);
+        assert!(wider_home);
+        Ok(())
+    }
 }

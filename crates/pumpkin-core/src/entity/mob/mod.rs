@@ -3480,7 +3480,8 @@ pub trait PathAwareEntity: Mob + Send + Sync {
         !self.get_mob_entity().steered().navigator().is_idle()
     }
 
-    // TODO: implement
+    /// Extra panic state of a path-aware mob. Running panic goals and the brain's
+    /// `IS_PANICKING` memory are already covered by `EntityBase::is_panicking`.
     fn is_panicking(&self) -> bool {
         false
     }

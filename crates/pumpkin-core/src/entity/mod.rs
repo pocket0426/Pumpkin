@@ -1010,7 +1010,6 @@ pub trait EntityBase: Send + Sync + std::any::Any {
         if entity.fire_ticks.load(Ordering::Relaxed) < ticks as i32 {
             entity.fire_ticks.store(ticks as i32, Ordering::Relaxed);
         }
-        // TODO: defrost
     }
 
     /// Called when a player collides with an entity
@@ -5940,7 +5939,9 @@ impl Entity {
 
             // Vanilla: ridingCooldown = 60 (prevents immediate re-mount)
             passenger_entity.riding_cooldown.store(60, Relaxed);
-            // TODO: world.emitGameEvent(passenger, GameEvent.ENTITY_DISMOUNT, vehicle.pos)
+            self.world
+                .load()
+                .emit_game_event(GameEvent::EntityDismount.name(), self.pos.load());
 
             passenger_entity
                 .bedrock_flags
@@ -6587,6 +6588,15 @@ impl Entity {
 
                 self.fire_ticks.store(fire_ticks - 1, Ordering::Relaxed);
             }
+            // A burning entity thaws at once.
+            if self.get_frozen_ticks() > 0 {
+                self.set_frozen_ticks(0);
+                self.world.load().sync_world_event(
+                    pumpkin_data::world::WorldEvent::SoundExtinguishFire,
+                    self.block_pos.load(),
+                    1,
+                );
+            }
         }
 
         // Check if visual fire should be sent
@@ -6944,6 +6954,47 @@ mod velocity_sync_tests {
         assert!(player.velocity_changed_since_sent());
 
         world.level.shutdown().await;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod thaw_tests {
+    use pumpkin_data::entity::EntityType;
+    use pumpkin_util::math::vector3::Vector3;
+
+    use super::*;
+    use crate::entity::ai::test_support::world;
+    use crate::entity::r#type::from_type;
+
+    #[tokio::test]
+    async fn fire_thaws_a_frozen_entity_at_once() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let spawn = || {
+            from_type(
+                &EntityType::COW,
+                Vector3::new(0.5, 64.0, 0.5),
+                &world,
+                uuid::Uuid::new_v4(),
+            )
+        };
+        let burning = spawn();
+        let cold = spawn();
+        for cow in [&burning, &cold] {
+            cow.get_entity().set_frozen_ticks(100);
+        }
+        burning.get_entity().fire_ticks.store(60, Ordering::Relaxed);
+        burning.get_entity().base_tick(burning.as_ref());
+        cold.get_entity().base_tick(cold.as_ref());
+        let frozen = (
+            burning.get_entity().get_frozen_ticks(),
+            cold.get_entity().get_frozen_ticks(),
+        );
+        world.level.shutdown().await;
+
+        // Only the burning one thaws in the base tick.
+        assert_eq!(frozen, (0, 100));
         Ok(())
     }
 }
