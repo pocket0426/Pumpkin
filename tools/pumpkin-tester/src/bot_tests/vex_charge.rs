@@ -80,6 +80,14 @@ pub fn run_vex_charge_test(
             break;
         }
     }
+    // Why the vex may have refused its target, read before the cleanup below changes it.
+    let target_state = format!(
+        "; player health={}, gamemode={:?}, difficulty={:?}, attackable by the vex={}",
+        player.living_entity.health.load(),
+        player.gamemode.load(),
+        world.level_info.load().difficulty,
+        vex.mob_entity.living_entity.can_attack(player.as_ref()),
+    );
     let vex_pos = vex.get_entity().pos.load();
     let no_gravity = vex.get_entity().has_no_gravity();
 
@@ -98,7 +106,7 @@ pub fn run_vex_charge_test(
             player.get_entity().pos.load(),
             vex.get_entity().velocity.load(),
             vex.mob_entity.get_target().is_some()
-        ));
+        ) + &target_state);
     }
 
     summary_lines.push("[PASS] bot:vex_charges_through_blocks".into());

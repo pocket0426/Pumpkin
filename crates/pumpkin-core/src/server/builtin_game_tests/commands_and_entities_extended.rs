@@ -261,9 +261,12 @@ pub(super) async fn test_falling_anvil_lands_and_preserves_block(
         .start_sequence()
         .then_idle(14)
         .then_execute(move |helper| async move {
-            helper
-                .assert_block_present(&BlockPos::new(1, 1, 1), &Block::ANVIL)
-                .await
+            // A two block fall chips the anvil 15% of the time, like vanilla.
+            let landed = Block::from_state_id(helper.block_state_id(&BlockPos::new(1, 1, 1)).await);
+            helper.assert_true(
+                landed.has_tag(&tag::Block::MINECRAFT_ANVIL),
+                format!("expected an anvil where it landed, found {}", landed.name),
+            )
         })
         .then_succeed();
     Ok(())
