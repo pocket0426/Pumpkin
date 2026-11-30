@@ -49,6 +49,10 @@ impl Mob for WitherSkeletonEntity {
         &self.entity.mob_entity
     }
 
+    fn get_walk_target_value(&self, pos: &pumpkin_util::math::position::BlockPos) -> f32 {
+        super::walk_target_value(self, pos)
+    }
+
     fn on_attack(&self, target: &dyn EntityBase) {
         if let Some(living) = target.get_living_entity() {
             living.add_effect_with_source(

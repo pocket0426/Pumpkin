@@ -434,6 +434,7 @@ pub trait PathNavigationTrait: Send + Sync {
     fn recompute_path(&mut self, entity: &LivingEntity);
     fn should_recompute_path(&self, entity: &LivingEntity, position: BlockPos) -> bool;
     fn set_avoid_sun(&mut self, avoid_sun: bool);
+    fn avoids_sun(&self) -> bool;
     fn set_can_walk_over_fences(&mut self, can_walk: bool);
     fn set_can_open_doors(&mut self, can_open: bool);
     fn set_can_pass_doors(&mut self, can_pass: bool);
@@ -1374,6 +1375,10 @@ impl PathNavigationTrait for GroundPathNavigation {
         self.inner.avoid_sun = avoid_sun;
     }
 
+    fn avoids_sun(&self) -> bool {
+        self.inner.avoid_sun
+    }
+
     fn set_can_walk_over_fences(&mut self, can_walk: bool) {
         self.inner.can_walk_over_fences = can_walk;
     }
@@ -1666,6 +1671,10 @@ impl PathNavigationTrait for FlyingPathNavigation {
 
     fn set_avoid_sun(&mut self, avoid_sun: bool) {
         self.inner.avoid_sun = avoid_sun;
+    }
+
+    fn avoids_sun(&self) -> bool {
+        self.inner.avoid_sun
     }
 
     fn set_can_walk_over_fences(&mut self, can_walk: bool) {
@@ -1982,6 +1991,10 @@ impl PathNavigationTrait for WaterBoundPathNavigation {
         self.inner.avoid_sun = avoid_sun;
     }
 
+    fn avoids_sun(&self) -> bool {
+        self.inner.avoid_sun
+    }
+
     fn set_can_walk_over_fences(&mut self, can_walk: bool) {
         self.inner.can_walk_over_fences = can_walk;
     }
@@ -2243,6 +2256,10 @@ impl PathNavigationTrait for WallClimberNavigation {
 
     fn set_avoid_sun(&mut self, avoid_sun: bool) {
         self.inner.set_avoid_sun(avoid_sun);
+    }
+
+    fn avoids_sun(&self) -> bool {
+        self.inner.avoids_sun()
     }
 
     fn set_can_walk_over_fences(&mut self, can_walk: bool) {
@@ -2557,6 +2574,10 @@ impl PathNavigationTrait for AmphibiousPathNavigation {
 
     fn set_avoid_sun(&mut self, avoid_sun: bool) {
         self.inner.avoid_sun = avoid_sun;
+    }
+
+    fn avoids_sun(&self) -> bool {
+        self.inner.avoid_sun
     }
 
     fn set_can_walk_over_fences(&mut self, can_walk: bool) {

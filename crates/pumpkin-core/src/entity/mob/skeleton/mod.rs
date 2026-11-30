@@ -12,9 +12,10 @@ use crate::entity::{
     ai::behavior::fleeing::{self, Flee},
     ai::behavior::hunting::{self, Hunt},
     ai::goal::{
-        bow_attack::BowAttackGoal, look_around::RandomLookAroundGoal,
-        look_at_entity::LookAtEntityGoal, melee_attack::MeleeAttackGoal, revenge::RevengeGoal,
-        swim::SwimGoal, wander_around::WanderAroundGoal,
+        bow_attack::BowAttackGoal, flee_sun::FleeSunGoal, look_around::RandomLookAroundGoal,
+        look_at_entity::LookAtEntityGoal, melee_attack::MeleeAttackGoal,
+        restrict_sun::RestrictSunGoal, revenge::RevengeGoal, swim::SwimGoal,
+        wander_around::WanderAroundGoal,
     },
     ai::target_match::TargetMatch,
     mob::{Mob, MobEntity, equipment::RegionalDifficulty},
@@ -65,7 +66,8 @@ impl SkeletonEntityBase {
             let target_selector = &mob_arc.mob_entity.target_selector;
 
             goal_selector.add_goal(0, Box::new(SwimGoal::default()));
-            // TODO: RestrictSunGoal(2) and FleeSunGoal(3), once both match vanilla.
+            goal_selector.add_goal(2, Box::new(RestrictSunGoal::new()));
+            goal_selector.add_goal(3, Box::new(FleeSunGoal::new(1.0)));
             fleeing::apply(goal_selector, SKELETON_FLEES);
             // Vanilla `reassessWeaponGoal`: the bow or the melee goal at 4, by the held weapon.
             goal_selector.add_goal(
@@ -102,9 +104,21 @@ pub fn wants_to_pick_up<M: Mob + ?Sized>(mob: &M, stack: &ItemStack) -> bool {
         && mob.can_hold_item(stack)
 }
 
+/// Vanilla `Monster.getWalkTargetValue`: the darker a spot, the better.
+pub fn walk_target_value(mob: &dyn Mob, pos: &pumpkin_util::math::position::BlockPos) -> f32 {
+    -mob.get_entity()
+        .world
+        .load()
+        .get_pathfinding_cost_from_light_levels(pos)
+}
+
 impl Mob for SkeletonEntityBase {
     fn get_mob_entity(&self) -> &MobEntity {
         &self.mob_entity
+    }
+
+    fn get_walk_target_value(&self, pos: &pumpkin_util::math::position::BlockPos) -> f32 {
+        walk_target_value(self, pos)
     }
 
     fn populate_default_equipment_slots(
@@ -259,6 +273,66 @@ mod tests {
 
         assert!(!weak);
         assert!(slow);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_bare_headed_skeleton_keeps_its_paths_out_of_the_sun_by_day() -> TestResult {
+        use crate::entity::ai::goal::Goal;
+
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let skeleton = SkeletonEntityBase::new(entity(&world, &EntityType::SKELETON));
+        let avoids_sun = || skeleton.mob_entity.steered().navigator().avoids_sun();
+        let mut goal = RestrictSunGoal::new();
+
+        let bright = world.is_bright_outside();
+        let starts_bare = goal.can_start(&*skeleton);
+        goal.start(&*skeleton);
+        let avoiding = avoids_sun();
+        goal.stop(&*skeleton);
+        let released = !avoids_sun();
+        skeleton
+            .mob_entity
+            .living_entity
+            .entity_equipment
+            .lock()
+            .unwrap()
+            .put(
+                &EquipmentSlot::HEAD,
+                ItemStack::new(1, &Item::LEATHER_HELMET),
+            );
+        let starts_helmeted = goal.can_start(&*skeleton);
+        world.level.shutdown().await;
+
+        assert!(bright, "the fixture world is in daylight");
+        assert!(starts_bare);
+        assert!(avoiding, "the goal turns sun avoidance on");
+        assert!(released, "and off again when it stops");
+        assert!(!starts_helmeted, "a helmet takes the sun instead");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn skeletons_prefer_the_dark_like_every_monster() -> TestResult {
+        use pumpkin_util::math::position::BlockPos;
+
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let pos = BlockPos::new(0, 64, 0);
+        let skeleton = SkeletonEntityBase::new(entity(&world, &EntityType::SKELETON));
+        let stray = StraySkeletonEntity::new(entity(&world, &EntityType::STRAY));
+
+        let cost = world.get_pathfinding_cost_from_light_levels(&pos);
+        let values = [
+            skeleton.get_walk_target_value(&pos),
+            stray.get_walk_target_value(&pos),
+        ];
+        world.level.shutdown().await;
+
+        // An unlit fixture world: brightness 0, cost -0.5, so the spot is liked.
+        assert!(cost < 0.0);
+        assert_eq!(values, [-cost, -cost]);
         Ok(())
     }
 }

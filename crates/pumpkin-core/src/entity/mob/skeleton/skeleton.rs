@@ -35,6 +35,10 @@ impl Mob for SkeletonEntity {
         &self.entity.mob_entity
     }
 
+    fn get_walk_target_value(&self, pos: &pumpkin_util::math::position::BlockPos) -> f32 {
+        super::walk_target_value(self, pos)
+    }
+
     fn populate_default_equipment_slots(
         &self,
         world: &Arc<World>,
