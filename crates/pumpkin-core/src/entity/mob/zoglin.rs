@@ -1,23 +1,22 @@
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
 
 use pumpkin_data::BlockState;
 use pumpkin_data::attributes::Attributes;
-use pumpkin_data::entity::EntityType;
+use pumpkin_data::damage::DamageType;
 use pumpkin_data::sound::Sound;
 use pumpkin_data::tracked_data;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::position::BlockPos;
 
+use crate::entity::ai::brain::memory::types;
 use crate::entity::{
     Entity, EntityBase,
-    ai::goal::{
-        active_target::ActiveTargetGoal, look_around::RandomLookAroundGoal,
-        look_at_entity::LookAtEntityGoal, melee_attack::MeleeAttackGoal, revenge::RevengeGoal,
-        swim::SwimGoal, wander_around::WanderAroundGoal,
+    mob::{
+        Mob, MobEntity, MobMetadata,
+        hoglin::{hurt_and_throw_target, throw_target},
+        zoglin_ai,
     },
-    living::LivingEntity,
-    mob::{Mob, MobEntity, MobMetadata, hoglin::hurt_and_throw_target},
 };
 use crate::world::World;
 
@@ -65,43 +64,8 @@ impl ZoglinEntity {
             mob_entity,
             is_baby: AtomicBool::new(false),
         };
-        let mob_arc = Arc::new(zoglin);
-        let mob_weak: Weak<dyn Mob> = {
-            let mob_arc: Arc<dyn Mob> = mob_arc.clone();
-            Arc::downgrade(&mob_arc)
-        };
-
-        {
-            let goal_selector = &mob_arc.mob_entity.goals_selector;
-
-            goal_selector.add_goal(0, Box::new(SwimGoal::default()));
-            goal_selector.add_goal(4, Box::new(MeleeAttackGoal::new(1.0, true)));
-            goal_selector.add_goal(5, Box::new(WanderAroundGoal::new(1.0)));
-            goal_selector.add_goal(
-                6,
-                LookAtEntityGoal::with_default(mob_weak.clone(), &EntityType::PLAYER, 8.0),
-            );
-            goal_selector.add_goal(7, Box::new(RandomLookAroundGoal::default()));
-
-            let target_selector = &mob_arc.mob_entity.target_selector;
-            target_selector.add_goal(1, Box::new(RevengeGoal::new(true)));
-            target_selector.add_goal(
-                2,
-                Box::new(ActiveTargetGoal::new(
-                    &mob_arc.mob_entity,
-                    &EntityType::PLAYER,
-                    10,
-                    true,
-                    false,
-                    Some(|target: &LivingEntity, _world: &World| {
-                        target.entity.entity_type != &EntityType::ZOGLIN
-                            && target.entity.entity_type != &EntityType::CREEPER
-                    }),
-                )),
-            );
-        };
-
-        mob_arc
+        // No goals: vanilla drives a zoglin entirely from its brain.
+        Arc::new(zoglin)
     }
 
     #[must_use]
@@ -132,6 +96,73 @@ impl Mob for ZoglinEntity {
 
     fn get_mob_entity(&self) -> &MobEntity {
         &self.mob_entity
+    }
+
+    fn make_brain(
+        &self,
+        packed: &crate::entity::ai::brain::memory::PackedMemories,
+    ) -> crate::entity::ai::brain::Brain {
+        zoglin_ai::ZOGLIN_PROVIDER.make_brain(self, packed)
+    }
+
+    fn after_brain_tick(&self, tick: &mut crate::entity::ai::brain::BrainTick<'_>) {
+        zoglin_ai::update_activity(tick);
+    }
+
+    fn custom_server_ai_step(&self, _caller: &dyn EntityBase) {
+        if !crate::entity::ai::brain::behavior::utils::is_alive(self) {
+            // No AI while dying, but still drain the inbox
+            self.mob_entity.apply_brain_inbox(self);
+            return;
+        }
+        self.mob_entity.tick_brain(self);
+    }
+
+    /// The brain half of vanilla `Zoglin.hurtServer`: whoever is behind the damage.
+    fn on_damage_with_context(
+        &self,
+        _damage_type: DamageType,
+        source: Option<&dyn EntityBase>,
+        cause: Option<&dyn EntityBase>,
+    ) -> bool {
+        let Some(attacker) = cause.or(source) else {
+            return true;
+        };
+        let world = self.get_entity().world.load_full();
+        let id = attacker.get_entity().entity_id;
+        if let Some(attacker) = world
+            .get_entity_by_id(id)
+            .or_else(|| {
+                world
+                    .get_player_by_id(id)
+                    .map(|player| player as Arc<dyn EntityBase>)
+            })
+            .filter(|attacker| attacker.get_living_entity().is_some())
+        {
+            self.mob_entity.post_to_brain(Box::new(move |tick| {
+                zoglin_ai::was_hurt_by(tick, &attacker);
+            }));
+        }
+        true
+    }
+
+    /// Vanilla `blockedByItem`: an adult still throws whoever blocked it.
+    fn blocked_by_item(&self, defender: &dyn EntityBase) {
+        if !self.is_baby() {
+            throw_target(&self.mob_entity.living_entity, defender);
+        }
+    }
+
+    /// Vanilla `getAmbientSound`: angry while it has someone to attack.
+    fn get_ambient_sound(&self) -> Option<Sound> {
+        let angry = self.mob_entity.with_brain(self, |brain| {
+            brain.has_memory_value(types::ATTACK_TARGET.id())
+        });
+        Some(if angry {
+            Sound::EntityZoglinAngry
+        } else {
+            Sound::EntityZoglinAmbient
+        })
     }
 
     fn finalize_spawn(
@@ -178,5 +209,123 @@ impl Mob for ZoglinEntity {
             target,
             !self.is_baby(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pumpkin_data::entity::EntityType;
+    use pumpkin_data::environment_attribute::Activity;
+    use pumpkin_util::math::vector3::Vector3;
+
+    use super::*;
+    use crate::entity::ai::test_support::world;
+    use crate::entity::r#type::from_type;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn zoglin(world: &Arc<World>) -> Arc<ZoglinEntity> {
+        let zoglin = ZoglinEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::ZOGLIN,
+        ));
+        world.spawn_entity(zoglin.clone());
+        zoglin
+    }
+
+    fn spawn(world: &Arc<World>, entity_type: &'static EntityType, x: f64) -> Arc<dyn EntityBase> {
+        let entity = from_type(
+            entity_type,
+            Vector3::new(x, 64.0, 0.5),
+            world,
+            uuid::Uuid::new_v4(),
+        );
+        world.spawn_entity(entity.clone());
+        entity
+    }
+
+    fn think(zoglin: &Arc<ZoglinEntity>, ticks: usize) {
+        for _ in 0..ticks {
+            zoglin.custom_server_ai_step(&**zoglin);
+        }
+    }
+
+    fn attack_target(zoglin: &Arc<ZoglinEntity>) -> Option<i32> {
+        zoglin.mob_entity.with_brain(&**zoglin, |brain| {
+            brain
+                .get(types::ATTACK_TARGET)
+                .map(|entity| entity.get_entity().entity_id)
+        })
+    }
+
+    fn activity(zoglin: &Arc<ZoglinEntity>) -> Option<Activity> {
+        zoglin
+            .mob_entity
+            .with_brain(&**zoglin, |brain| brain.get_active_non_core_activity())
+    }
+
+    #[test]
+    fn creepers_and_zoglins_are_never_prey() {
+        let folder = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let world = world(&folder);
+            let creeper = spawn(&world, &EntityType::CREEPER, 2.5);
+            let other = spawn(&world, &EntityType::ZOGLIN, 3.5);
+            let cow = spawn(&world, &EntityType::COW, 4.5);
+            let verdict = (
+                zoglin_ai::is_valid_prey(creeper.as_ref()),
+                zoglin_ai::is_valid_prey(other.as_ref()),
+                zoglin_ai::is_valid_prey(cow.as_ref()),
+            );
+            world.level.shutdown().await;
+            assert_eq!(verdict, (false, false, true));
+        });
+    }
+
+    #[tokio::test]
+    async fn it_goes_for_the_nearest_living_thing_that_is_not_a_creeper() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let _creeper = spawn(&world, &EntityType::CREEPER, 2.5);
+        let hunter = zoglin(&world);
+        // The living-entity sensor runs once a second.
+        think(&hunter, 40);
+        let before = activity(&hunter);
+        let cow = spawn(&world, &EntityType::COW, 5.5);
+        think(&hunter, 40);
+        let after = (activity(&hunter), attack_target(&hunter));
+        world.level.shutdown().await;
+
+        assert_eq!(before, Some(Activity::Idle));
+        assert_eq!(
+            after,
+            (Some(Activity::Fight), Some(cow.get_entity().entity_id))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn it_turns_on_whoever_hurt_it() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let hunter = zoglin(&world);
+        think(&hunter, 2);
+        // Out of the sensor's sight when it was last run: only the hit points at it.
+        let golem = spawn(&world, &EntityType::IRON_GOLEM, 3.5);
+        hunter.on_damage_with_context(DamageType::MOB_ATTACK, None, Some(golem.as_ref()));
+        think(&hunter, 1);
+        let provoked = (activity(&hunter), attack_target(&hunter));
+        world.level.shutdown().await;
+
+        assert_eq!(
+            provoked,
+            (Some(Activity::Fight), Some(golem.get_entity().entity_id))
+        );
+        Ok(())
     }
 }

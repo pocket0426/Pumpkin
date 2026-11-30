@@ -104,6 +104,7 @@ pub mod warden;
 pub mod warden_spawn_tracker;
 pub mod witch;
 pub mod zoglin;
+pub mod zoglin_ai;
 pub mod zombie;
 pub mod zombified_piglin;
 
