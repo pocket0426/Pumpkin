@@ -17,6 +17,7 @@ use rand::seq::SliceRandom;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::block::blocks::fire::{FireBlockBase, fire::FireBlock};
+use crate::block::blocks::infested::InfestedBlock;
 use crate::{
     block::{ExplodeArgs, collect_loot},
     entity::{Entity, EntityBase, item::ItemEntity, projectile::is_redirectable, tnt::TNTEntity},
@@ -797,6 +798,7 @@ impl<'a> Explosion<'a> {
                     .indirect_source()
                     .is_some_and(|cause| cause.get_player().is_some());
                 let mut drops: Vec<(BlockPos, ItemStack)> = Vec::new();
+                let mut infested = Vec::new();
 
                 for pos in blocks {
                     // Vanilla reads the live state: updates from earlier blocks may have broken or replaced this one.
@@ -811,6 +813,10 @@ impl<'a> Explosion<'a> {
                         // block's experience (`spawnAfterBreak`).
                         if by_player {
                             crate::block::drop_experience(world, block, pos);
+                        }
+                        // The other half of `spawnAfterBreak`: what lived in the block.
+                        if InfestedBlock::is_infested(block) {
+                            infested.push(*pos);
                         }
                         let params = LootContextParameters {
                             block_state: Some(state),
@@ -837,6 +843,9 @@ impl<'a> Explosion<'a> {
                 }
                 for (pos, stack) in drops {
                     world.drop_stack(&pos, stack);
+                }
+                for pos in infested {
+                    InfestedBlock::spawn_infestation(world, &pos);
                 }
                 blocks.len() as u32
             }
