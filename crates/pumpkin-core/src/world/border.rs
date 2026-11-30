@@ -199,6 +199,14 @@ impl Worldborder {
         self.is_within_bounds(x, z, 0.0)
     }
 
+    /// Vanilla `isWithinBounds(ChunkPos)`: both block corners of the chunk lie inside.
+    #[must_use]
+    pub fn contains_chunk(&self, chunk_x: i32, chunk_z: i32) -> bool {
+        let (min_x, min_z) = (chunk_x << 4, chunk_z << 4);
+        self.contains(f64::from(min_x), f64::from(min_z))
+            && self.contains(f64::from(min_x + 15), f64::from(min_z + 15))
+    }
+
     #[must_use]
     pub fn contains_block(&self, x: i32, z: i32) -> bool {
         self.contains(f64::from(x), f64::from(z))
@@ -280,5 +288,16 @@ mod tests {
         assert_eq!(border.clamp_block(100, 100), (4, 4));
         assert_eq!(border.clamp_block(-100, -100), (-5, -5));
         assert_eq!(border.clamp_block(2, -3), (2, -3));
+    }
+
+    #[test]
+    fn a_chunk_is_inside_only_when_both_corners_are() {
+        let border = Worldborder::new(0.0, 0.0, 64.0, 0, 5, 15);
+
+        assert!(border.contains_chunk(0, 0));
+        assert!(border.contains_chunk(-2, 1));
+        assert!(!border.contains_chunk(2, 0), "starts at the edge");
+        assert!(!border.contains_chunk(-3, 0));
+        assert!(!border.contains_chunk(40, 40));
     }
 }

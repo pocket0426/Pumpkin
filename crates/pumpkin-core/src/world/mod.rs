@@ -2732,7 +2732,15 @@ impl World {
         if spawn_list.is_empty() {
             return;
         }
-        // TODO this.level.canSpawnEntitiesInChunk(chunkPos)
+        // Vanilla `canSpawnEntitiesInChunk`: nothing spawns naturally outside the world border.
+        if !self
+            .worldborder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_chunk(chunk_pos.x, chunk_pos.y)
+        {
+            return;
+        }
         spawn_for_chunk(
             self,
             chunk_pos,
@@ -4388,7 +4396,7 @@ impl World {
                 position,
                 power,
                 block_count as i32,
-                None,
+                explosion.player_knockback(player.entity_id()),
                 VarInt(particle as i32),
                 sound.clone(),
             ));

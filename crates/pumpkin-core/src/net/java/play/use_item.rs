@@ -186,7 +186,7 @@ impl JavaClient {
             return true;
         }
 
-        // TODO: Apply fishing rod durability on retrieval based on catch type.
+        // The rod's wear by catch type is applied when the bobber is reeled in.
         let mut fish_event = PlayerFishEvent::new(
             player.clone(),
             None,
