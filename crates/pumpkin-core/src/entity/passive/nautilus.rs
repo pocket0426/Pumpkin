@@ -11,14 +11,12 @@ use pumpkin_data::{
     effect::StatusEffect,
     entity::EntityStatus,
     item_stack::ItemStack,
-    particle::Particle,
     potion::Effect,
     sound::{Sound, SoundCategory},
 };
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_protocol::bedrock::server::ActorEventID;
 use pumpkin_util::math::position::BlockPos;
-use pumpkin_util::math::vector3::Vector3;
 
 use crate::entity::{
     Entity, EntityBase,
@@ -367,22 +365,7 @@ pub(super) fn tick_abstract_nautilus(
         }
     }
 
-    if entity.touching_water.load(Ordering::Relaxed) {
-        let velo = entity.velocity.load();
-        let speed = velo.length();
-        let prob = (speed * 2.0).clamp(0.15, 1.0);
-        if rand::random::<f64>() < prob {
-            let world = entity.world.load();
-            let pos = entity.pos.load();
-            world.spawn_particle(
-                pos + Vector3::new(0.0, 0.25, 0.0),
-                Vector3::new(0.4, 0.4, 0.4),
-                0.5,
-                2,
-                Particle::Bubble,
-            );
-        }
-    }
+    // `spawnBubbles` is the client's: `Level.addParticle` does nothing on a server.
 }
 
 pub(super) fn interact_abstract_nautilus<M: Animal>(

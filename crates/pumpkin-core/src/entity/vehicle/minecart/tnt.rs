@@ -2,11 +2,9 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 use crossbeam::atomic::AtomicCell;
 use pumpkin_data::entity::EntityStatus;
-use pumpkin_data::particle::Particle;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
-use pumpkin_util::math::vector3::Vector3;
 use rand::RngExt;
 
 use std::sync::Arc;
@@ -56,16 +54,8 @@ impl TntMinecart {
         let entity = minecart.get_entity();
         let fuse = self.fuse.load(Ordering::Relaxed);
         if fuse > 0 {
+            // The fuse smoke is the client's: it counts the fuse down itself after `TntPrime`.
             self.fuse.store(fuse - 1, Ordering::Relaxed);
-            let mut smoke_pos = entity.pos.load();
-            smoke_pos.y += 0.5;
-            entity.world.load().spawn_particle(
-                smoke_pos,
-                Vector3::new(0.0, 0.0, 0.0),
-                0.0,
-                1,
-                Particle::Smoke,
-            );
         } else if fuse == 0 {
             let velocity = entity.velocity.load();
             self.explode(
