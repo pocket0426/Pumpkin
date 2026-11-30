@@ -16,6 +16,7 @@ use pumpkin_world::chunk::ChunkData;
 use rand::seq::SliceRandom;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::block::blocks::fire::{FireBlockBase, fire::FireBlock};
 use crate::{
     block::{ExplodeArgs, collect_loot},
     entity::{Entity, EntityBase, item::ItemEntity, projectile::is_redirectable, tnt::TNTEntity},
@@ -193,6 +194,8 @@ pub struct Explosion<'a> {
     large_particle: Particle,
     sound: Sound,
     from_wind_charge: bool,
+    /// Vanilla `fire`: a third of the cleared blocks above solid ground catch fire.
+    fire: bool,
 }
 
 impl<'a> Explosion<'a> {
@@ -212,6 +215,7 @@ impl<'a> Explosion<'a> {
             large_particle: Particle::ExplosionEmitter,
             sound: Sound::EntityGenericExplode,
             from_wind_charge: false,
+            fire: false,
         }
     }
 
@@ -221,6 +225,13 @@ impl<'a> Explosion<'a> {
         calculator: Arc<dyn ExplosionDamageCalculator>,
     ) -> Self {
         self.damage_calculator = Some(calculator);
+        self
+    }
+
+    /// Whether the explosion leaves fire behind, like a bed's or a ghast fireball's.
+    #[must_use]
+    pub const fn with_fire(mut self, fire: bool) -> Self {
+        self.fire = fire;
         self
     }
 
@@ -425,8 +436,11 @@ impl<'a> Explosion<'a> {
 
                         let (_fluid, fluid_state) = Fluid::fluid_state_of(state_id);
 
+                        // Vanilla: air has no resistance, but its position still counts as
+                        // exploded. The packet's block count and fire placement rely on that.
+                        let mut protects_rail = false;
                         if !state.is_air() || !fluid_state.is_empty {
-                            let protects_rail = self.protects_rail(world, &block_pos, block);
+                            protects_rail = self.protects_rail(world, &block_pos, block);
                             let resistance = if protects_rail {
                                 Some(0.0)
                             } else {
@@ -449,13 +463,13 @@ impl<'a> Explosion<'a> {
                             if let Some(resistance) = resistance {
                                 h -= (resistance + 0.3) * 0.3;
                             }
+                        }
 
-                            if h > 0.0
-                                && !protects_rail
-                                && calc.should_block_explode(self, world, &block_pos, block, h)
-                            {
-                                positions.insert(block_pos);
-                            }
+                        if h > 0.0
+                            && !protects_rail
+                            && calc.should_block_explode(self, world, &block_pos, block, h)
+                        {
+                            positions.insert(block_pos);
                         }
 
                         pos_x += dir_x * 0.3;
@@ -673,20 +687,44 @@ impl<'a> Explosion<'a> {
 
     /// Vanilla `ServerExplosion.explode`: returns the count of affected positions, also for `Keep`.
     pub fn explode(&self, world: &Arc<World>) -> u32 {
-        // TODO vanilla passes the source entity with the event. `Explosion` has no source yet.
-        world.emit_game_event(
+        world.emit_game_event_with_context(
             pumpkin_data::game_event::GameEvent::Explode.name(),
             self.pos,
+            &crate::world::game_event::GameEventContext {
+                source_entity: self.source,
+            },
         );
         // Vanilla collects the positions before `hurtEntities`: a crystal set off by the damage
         // must not change which blocks this explosion breaks. `Keep` counts them too, for the packet.
         let blocks = self.get_blocks_to_destroy(world);
         self.damage_entities(world);
+        let count = self.interact_with_blocks(world, &blocks);
+        if self.fire {
+            Self::create_fire(world, &blocks);
+        }
+        count
+    }
 
+    /// Vanilla `createFire`: one cleared position in three lights up if it stands on a solid block.
+    fn create_fire(world: &Arc<World>, blocks: &[BlockPos]) {
+        for pos in blocks {
+            if rand::random_range(0..3) != 0
+                || !world.get_block_state(pos).is_air()
+                || !world.get_block_state(&pos.down()).is_solid_render()
+            {
+                continue;
+            }
+            let fire = FireBlockBase::get_fire_type(world, pos);
+            let state = FireBlock.get_state_for_position(world, &fire, pos);
+            world.set_block_state(pos, state, BlockFlags::NOTIFY_ALL);
+        }
+    }
+
+    fn interact_with_blocks(&self, world: &Arc<World>, blocks: &[BlockPos]) -> u32 {
         match self.block_interaction {
             BlockInteraction::Keep => blocks.len() as u32,
             BlockInteraction::TriggerBlock => {
-                for pos in &blocks {
+                for pos in blocks {
                     // Vanilla `interactWithBlocks` reads the live state.
                     let block = world.get_block(pos);
                     if let Some(pumpkin_block) = world.block_registry.get_pumpkin_block(block.id) {
@@ -727,7 +765,7 @@ impl<'a> Explosion<'a> {
                 };
                 let mut drops: Vec<(BlockPos, ItemStack)> = Vec::new();
 
-                for pos in &blocks {
+                for pos in blocks {
                     // Vanilla reads the live state: updates from earlier blocks may have broken or replaced this one.
                     let (block, state) = world.get_block_and_state(pos);
                     if state.is_air() {
@@ -763,7 +801,6 @@ impl<'a> Explosion<'a> {
                 for (pos, stack) in drops {
                     world.drop_stack(&pos, stack);
                 }
-                // TODO: fire
                 blocks.len() as u32
             }
         }

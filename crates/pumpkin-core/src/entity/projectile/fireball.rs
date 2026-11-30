@@ -185,11 +185,15 @@ impl EntityBase for FireballEntity {
         }
 
         // Explodes where the fireball is, which is the hit point after the move.
-        world.explode_from(
-            self,
-            self.get_entity().pos.load(),
+        // Vanilla `LargeFireball.onHit`: it leaves fire behind unless mob griefing is off.
+        let fire = world.level_info.load().game_rules.mob_griefing;
+        let explosion = crate::world::Explosion::new(
             self.get_explosion_power(),
-            crate::world::ExplosionInteraction::Mob,
-        );
+            self.get_entity().pos.load(),
+            world.get_block_interaction(crate::world::ExplosionInteraction::Mob),
+        )
+        .with_source(self)
+        .with_fire(fire);
+        world.run_explosion(&explosion);
     }
 }

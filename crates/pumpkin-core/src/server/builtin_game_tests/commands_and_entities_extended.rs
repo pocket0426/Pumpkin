@@ -640,3 +640,35 @@ pub(super) async fn test_fox_picks_ripe_sweet_berries(
         )
     })
 }
+
+/// Vanilla `ServerExplosion.createFire`: a ghast fireball's explosion sets fire to a third
+/// of the positions it reached that have a solid block underneath. A small blast reaches
+/// about nine floor positions, so once in forty runs nothing lights up: registered as flaky.
+pub(super) async fn test_ghast_fireball_explosion_leaves_fire(
+    helper: GameTestHelper,
+) -> GameTestResult<()> {
+    build_stone_floor(&helper, 5, 5).await?;
+    helper
+        .execute_command(
+            &BlockPos::new(2, 3, 2),
+            // Power 1 keeps the blast inside the test area.
+            "summon minecraft:fireball ~ ~ ~ {Motion:[0.0d,-1.0d,0.0d],ExplosionPower:1b}",
+        )
+        .await?;
+
+    helper.succeed_when(move |helper| async move {
+        let mut burning = 0;
+        for x in 0..5 {
+            for z in 0..5 {
+                let state = helper.block_state_id(&BlockPos::new(x, 1, z)).await;
+                if Block::from_state_id(state) == &Block::FIRE {
+                    burning += 1;
+                }
+            }
+        }
+        helper.assert_true(
+            burning > 0,
+            "expected the fireball's explosion to leave fire on the floor",
+        )
+    })
+}
