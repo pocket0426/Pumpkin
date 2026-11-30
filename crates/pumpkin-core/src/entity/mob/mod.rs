@@ -2340,6 +2340,9 @@ pub trait Mob: EntityBase + Send + Sync {
 
     fn do_push(&self, _entity: &Arc<dyn EntityBase>) {}
 
+    /// Vanilla `blockedByItem`: this mob's melee hit was stopped by `defender`'s shield.
+    fn blocked_by_item(&self, _defender: &dyn EntityBase) {}
+
     /// Runs before the normal damage path; `Some` ends the damage with that result.
     fn mob_hurt_server(
         &self,
@@ -2506,6 +2509,14 @@ pub trait Mob: EntityBase + Send + Sync {
     }
 
     fn as_cat(&self) -> Option<&crate::entity::passive::cat::CatEntity> {
+        None
+    }
+
+    fn as_guardian(&self) -> Option<&guardian::GuardianData> {
+        None
+    }
+
+    fn as_silverfish(&self) -> Option<&silverfish::SilverfishEntity> {
         None
     }
 

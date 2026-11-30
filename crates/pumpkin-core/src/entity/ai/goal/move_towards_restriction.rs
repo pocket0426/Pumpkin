@@ -25,6 +25,15 @@ impl MoveTowardsRestrictionGoal {
     }
 }
 
+impl MoveTowardsRestrictionGoal {
+    /// Replaces the controls the goal claims, vanilla `setFlags`.
+    #[must_use]
+    pub const fn with_controls(mut self, controls: Controls) -> Self {
+        self.goal_control = controls;
+        self
+    }
+}
+
 impl Goal for MoveTowardsRestrictionGoal {
     fn can_start(&mut self, mob: &dyn Mob) -> bool {
         let mob_entity = mob.get_mob_entity();

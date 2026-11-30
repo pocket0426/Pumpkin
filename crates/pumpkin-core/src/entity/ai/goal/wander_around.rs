@@ -76,6 +76,13 @@ impl WanderAroundGoal {
         self
     }
 
+    /// Replaces the controls the goal claims, vanilla `setFlags`.
+    #[must_use]
+    pub const fn with_controls(mut self, controls: Controls) -> Self {
+        self.goal_control = controls;
+        self
+    }
+
     /// Run once on the next check, ignoring the interval.
     pub const fn trigger(&mut self) {
         self.force_trigger = true;
