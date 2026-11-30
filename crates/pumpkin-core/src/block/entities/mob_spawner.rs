@@ -323,10 +323,36 @@ fn reset_spawner_delay<F: FnOnce()>(
     on_reset();
 }
 
-/// Vanilla `Mob.equip(EquipmentTable)`: rolls the loot table and puts each item in its slot.
-// TODO vanilla also takes the drop chances of the equipment table.
-pub(crate) fn equip_from_loot_table(world: &Arc<World>, entity: &Arc<dyn EntityBase>, key: &str) {
-    let Some(loot_table) = world.get_loot_table(key) else {
+/// Vanilla `EquipmentTable.slot_drop_chances`: the chance of each named slot, or one number
+/// for every slot.
+fn slot_drop_chance(
+    equipment: &NbtCompound,
+    slot: &pumpkin_data::data_component_impl::EquipmentSlot,
+) -> Option<f32> {
+    match equipment.get("slot_drop_chances")? {
+        pumpkin_nbt::tag::NbtTag::Compound(per_slot) => {
+            per_slot.child_tags.iter().find_map(|(name, chance)| {
+                (pumpkin_data::data_component_impl::EquipmentSlot::get_from_name(name)
+                    == Some(slot))
+                .then(|| chance.as_numeric_float())
+                .flatten()
+            })
+        }
+        chance => chance.as_numeric_float(),
+    }
+}
+
+/// Vanilla `Mob.equip(EquipmentTable)`: rolls the loot table, puts each item in its slot and
+/// gives the slot the table's drop chance.
+pub(crate) fn equip_from_table(
+    world: &Arc<World>,
+    entity: &Arc<dyn EntityBase>,
+    equipment_table: &NbtCompound,
+) {
+    let Some(loot_table) = equipment_table
+        .get_string("loot_table")
+        .and_then(|key| world.get_loot_table(key))
+    else {
         return;
     };
     let Some(living) = entity.get_living_entity() else {
@@ -352,6 +378,13 @@ pub(crate) fn equip_from_loot_table(world: &Arc<World>, entity: &Arc<dyn EntityB
                 |equippable| equippable.slot.clone(),
             );
         equipment.put(&slot, item.clone());
+        if let Some(chance) = slot_drop_chance(equipment_table, &slot) {
+            living
+                .equipment_drop_chances
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(slot.clone(), chance);
+        }
         equipment_changes.push((slot, item));
     }
     drop(equipment);
@@ -448,12 +481,8 @@ fn spawn_one(
             None,
         );
     }
-    if let Some(loot_table) = spawn_data
-        .raw
-        .get_compound("equipment")
-        .and_then(|equipment| equipment.get_string("loot_table"))
-    {
-        equip_from_loot_table(world, &entity, loot_table);
+    if let Some(equipment) = spawn_data.raw.get_compound("equipment") {
+        equip_from_table(world, &entity, equipment);
     }
     let entity_pos = entity.get_entity().pos.load();
     world.spawn_entity(entity);
@@ -868,5 +897,30 @@ mod tests {
             saved.get_list("SpawnPotentials").map(<[NbtTag]>::len),
             Some(1)
         );
+    }
+
+    #[test]
+    fn equipment_drop_chances_are_one_number_or_one_per_slot() {
+        use pumpkin_data::data_component_impl::EquipmentSlot;
+
+        let mut for_all = NbtCompound::new();
+        for_all.put_float("slot_drop_chances", 0.25);
+        let mut per_slot = NbtCompound::new();
+        per_slot.put_float("head", 1.0);
+        per_slot.put_double("mainhand", 0.5);
+        let mut by_slot = NbtCompound::new();
+        by_slot.put_compound("slot_drop_chances", per_slot);
+
+        assert_eq!(
+            slot_drop_chance(&NbtCompound::new(), &EquipmentSlot::HEAD),
+            None
+        );
+        assert_eq!(slot_drop_chance(&for_all, &EquipmentSlot::FEET), Some(0.25));
+        assert_eq!(slot_drop_chance(&by_slot, &EquipmentSlot::HEAD), Some(1.0));
+        assert_eq!(
+            slot_drop_chance(&by_slot, &EquipmentSlot::MAIN_HAND),
+            Some(0.5)
+        );
+        assert_eq!(slot_drop_chance(&by_slot, &EquipmentSlot::FEET), None);
     }
 }

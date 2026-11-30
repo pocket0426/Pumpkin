@@ -1042,13 +1042,7 @@ impl TrialSpawner {
             };
             let spawn_data = self.data.get_or_create_next_spawn_data(active_cfg);
             let ent_type = spawn_data.and_then(|sd| sd.entity_type)?;
-            let equip = spawn_data
-                .and_then(|sd| {
-                    sd.equipment
-                        .as_ref()
-                        .and_then(|eq| eq.get_string("loot_table"))
-                })
-                .map(ToString::to_string);
+            let equip = spawn_data.and_then(|sd| sd.equipment.clone());
             let raw = spawn_data.and_then(|sd| sd.raw_entity_nbt.as_ref());
             let baby = raw
                 .and_then(|r| {
@@ -1137,7 +1131,7 @@ impl TrialSpawner {
         }
 
         if let Some(equip) = equipment_loot_table {
-            super::mob_spawner::equip_from_loot_table(world, &entity, &equip);
+            super::mob_spawner::equip_from_table(world, &entity, &equip);
         }
 
         let mut event =
