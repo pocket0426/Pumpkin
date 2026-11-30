@@ -8,7 +8,7 @@ use pumpkin_core::{
 use pumpkin_data::{Block, dimension::Dimension, entity::EntityType};
 use pumpkin_util::{GameMode, math::vector3::Vector3};
 
-/// A vex above a stone ceiling charges straight through it at the player underneath.
+/// A vex above a stone shell charges straight through it at the player inside.
 /// Whether a dive ends in a hit depends on the angle (as in vanilla), so the hit itself is
 /// covered by a unit test and this checks the flight.
 pub fn run_vex_charge_test(
@@ -26,17 +26,21 @@ pub fn run_vex_charge_test(
         other.set_gamemode(GameMode::Creative);
     }
     let origin = player.get_entity().block_pos.load();
-    // An open, floored cell for the bot (rough terrain could hurt it on its own), a stone
-    // ceiling two blocks thick over it, and open air above that for the vex.
+    // A vex that wandered over the border of a chunk still on its way froze there.
+    super::wait_for_neighbour_chunks(server, &world, origin)?;
+    // A closed stone shell two blocks thick around a small cell for the bot, and open air
+    // above it for the vex. With a mere ceiling the vex sometimes wandered off and dived in
+    // from the side, or caught sight of the player and then lost it again.
     let mut previous = Vec::new();
-    for dx in -1..=1 {
-        for dz in -1..=1 {
-            for dy in -1..=7 {
+    for dx in -3..=3i32 {
+        for dz in -3..=3i32 {
+            for dy in -2..=7 {
                 let pos = origin.offset(Vector3::new(dx, dy, dz));
-                let block = if dy == -1 || dy == 3 || dy == 4 {
-                    &Block::STONE
-                } else {
+                let in_cell = dx.abs() <= 1 && dz.abs() <= 1 && (0..=2).contains(&dy);
+                let block = if in_cell || dy >= 5 {
                     &Block::AIR
+                } else {
+                    &Block::STONE
                 };
                 previous.push((pos, world.get_block_state_id(&pos)));
                 world.set_block_state(&pos, block.default_state.id, BlockFlags::NOTIFY_ALL);
@@ -57,37 +61,12 @@ pub fn run_vex_charge_test(
     let target: Arc<dyn EntityBase> = player.clone();
     vex.mob_entity.set_target(Some(target));
 
-    let mut charged = false;
-    let mut was_inside_stone = false;
-    let mut closest = f64::MAX;
-    for _ in 0..400 {
-        // A vex inside stone cannot see, and its own target goals let go of what they
-        // cannot see: the target is held for it, the test is about the flight.
-        let target: Arc<dyn EntityBase> = player.clone();
-        vex.mob_entity.set_target(Some(target));
-        server.tick();
-        charged |= vex.is_charging();
-        let vex_entity = vex.get_entity();
-        was_inside_stone |= world.get_block(&vex_entity.block_pos.load()) == &Block::STONE;
-        closest = closest.min(
-            vex_entity
-                .pos
-                .load()
-                .squared_distance_to_vec(&player.get_entity().get_eye_pos())
-                .sqrt(),
-        );
-        if charged && was_inside_stone && closest < 1.0 {
-            break;
-        }
-    }
-    // Why the vex may have refused its target, read before the cleanup below changes it.
-    let target_state = format!(
-        "; player health={}, gamemode={:?}, difficulty={:?}, attackable by the vex={}",
-        player.living_entity.health.load(),
-        player.gamemode.load(),
-        world.level_info.load().difficulty,
-        vex.mob_entity.living_entity.can_attack(player.as_ref()),
-    );
+    let Flight {
+        charged,
+        was_inside_stone,
+        closest,
+        trace,
+    } = fly(server, &world, &vex, &player);
     let vex_pos = vex.get_entity().pos.load();
     let no_gravity = vex.get_entity().has_no_gravity();
 
@@ -102,13 +81,67 @@ pub fn run_vex_charge_test(
     }
     if !charged || !was_inside_stone || closest >= 1.0 || !no_gravity {
         return Err(format!(
-            "Vex above a stone ceiling: charged={charged}, passed through stone={was_inside_stone}, no gravity={no_gravity} (all expected true), closest to the player's eyes={closest:.2} (expected under 1); vex ended at {vex_pos:?}, player block at {origin:?}, player now at {:?}, vex velocity {:?}, vex target set={}",
+            "Vex above a stone shell: charged={charged}, passed through stone={was_inside_stone}, no gravity={no_gravity} (all expected true), closest to the player's eyes={closest:.2} (expected under 1); vex ended at {vex_pos:?}, player block at {origin:?}, player now at {:?}, vex velocity {:?}, vex target set={}",
             player.get_entity().pos.load(),
             vex.get_entity().velocity.load(),
             vex.mob_entity.get_target().is_some()
-        ) + &target_state);
+        ) + "; flight: "
+            + &trace.join(" | "));
     }
 
     summary_lines.push("[PASS] bot:vex_charges_through_blocks".into());
     Ok(())
+}
+
+struct Flight {
+    charged: bool,
+    was_inside_stone: bool,
+    closest: f64,
+    /// What the vex was doing every second, for a failure message.
+    trace: Vec<String>,
+}
+
+fn fly(
+    server: &Arc<Server>,
+    world: &pumpkin_core::world::World,
+    vex: &Arc<VexEntity>,
+    player: &Arc<pumpkin_core::entity::player::Player>,
+) -> Flight {
+    let mut flight = Flight {
+        charged: false,
+        was_inside_stone: false,
+        closest: f64::MAX,
+        trace: Vec::new(),
+    };
+    let mut ticks_without_target = 0;
+    for tick in 0..400 {
+        // A vex inside stone cannot see, and its own target goals let go of what they
+        // cannot see: the target is held for it, the test is about the flight.
+        let target: Arc<dyn EntityBase> = player.clone();
+        vex.mob_entity.set_target(Some(target));
+        server.tick();
+        flight.charged |= vex.is_charging();
+        ticks_without_target += i32::from(vex.mob_entity.get_target().is_none());
+        let vex_entity = vex.get_entity();
+        let pos = vex_entity.pos.load();
+        flight.was_inside_stone |= world.get_block(&vex_entity.block_pos.load()) == &Block::STONE;
+        flight.closest = flight.closest.min(
+            pos.squared_distance_to_vec(&player.get_entity().get_eye_pos())
+                .sqrt(),
+        );
+        if tick % 20 == 0 {
+            flight.trace.push(format!(
+                "t{tick} ({:.1},{:.1},{:.1}) charging={} wanted={} lost target on {ticks_without_target} ticks",
+                pos.x,
+                pos.y,
+                pos.z,
+                vex.is_charging(),
+                vex.has_wanted(),
+            ));
+        }
+        if flight.charged && flight.was_inside_stone && flight.closest < 1.0 {
+            break;
+        }
+    }
+    flight
 }

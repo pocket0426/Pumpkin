@@ -45,10 +45,12 @@ impl CaptureReporter {
 
 impl GameTestReporter for CaptureReporter {
     fn send_message(&self, message: TextComponent) {
+        let message_text = message.get_text();
+        crate::progress(&message_text);
         self.messages
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(message.get_text());
+            .push(message_text);
     }
 }
 

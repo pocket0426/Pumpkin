@@ -10,12 +10,23 @@ use pumpkin_gametest::GameTestRunner;
 use tokio::net::TcpListener;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+/// Says which stage starts when `PUMPKIN_TESTER_PROGRESS` is set. The summary is only
+/// printed at the end, so without this a run that never ends shows nothing.
+#[expect(clippy::print_stderr, reason = "opt-in progress output of a CLI")]
+pub(crate) fn progress(stage: &str) {
+    if std::env::var_os("PUMPKIN_TESTER_PROGRESS").is_some() {
+        eprintln!("[progress] {stage}");
+    }
+}
+
 async fn run_all_suites(server: &Arc<Server>, addr: SocketAddr) -> Result<Vec<String>, String> {
     let mut summary_lines = Vec::new();
     let mut runner = GameTestRunner::new();
 
     bot_tests::run_bot_tests(server, addr, &mut runner, &mut summary_lines).await?;
+    progress("gametests");
     gametests::run_gametests(server, &mut runner, &mut summary_lines).await?;
+    progress("done");
 
     Ok(summary_lines)
 }

@@ -203,7 +203,8 @@ impl VexEntity {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn has_wanted(&self) -> bool {
+    #[must_use]
+    pub fn has_wanted(&self) -> bool {
         self.move_control().has_wanted()
     }
 
