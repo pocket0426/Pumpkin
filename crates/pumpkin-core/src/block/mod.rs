@@ -603,24 +603,29 @@ pub fn drop_loot(
             .is_some_and(|e| tool.get_enchantment_level(e) > 0)
     });
 
-    if experience
-        && !has_silk_touch
-        && let Some(experience) = &block.experience
-    {
-        let mut random = RandomGenerator::Xoroshiro(Xoroshiro::from_seed(get_seed()));
-        let amount = experience.experience.get(&mut random);
-        if amount > 0 {
-            let mut event = crate::plugin::block::block_exp::BlockExpEvent {
-                block_pos: *pos,
-                world: world.clone(),
-                exp: amount,
-            };
-            if let Some(server) = world.server.upgrade() {
-                server.plugin_manager.fire_blocking(&server, &mut event);
-            }
-            if event.exp > 0 {
-                ExperienceOrbEntity::spawn(world, pos.to_f64(), event.exp as u32);
-            }
+    if experience && !has_silk_touch {
+        drop_experience(world, block, pos);
+    }
+}
+
+/// Vanilla `tryDropExperience` for a tool without Silk Touch: the block's experience as orbs.
+pub fn drop_experience(world: &Arc<World>, block: &Block, pos: &BlockPos) {
+    let Some(experience) = &block.experience else {
+        return;
+    };
+    let mut random = RandomGenerator::Xoroshiro(Xoroshiro::from_seed(get_seed()));
+    let amount = experience.experience.get(&mut random);
+    if amount > 0 {
+        let mut event = crate::plugin::block::block_exp::BlockExpEvent {
+            block_pos: *pos,
+            world: world.clone(),
+            exp: amount,
+        };
+        if let Some(server) = world.server.upgrade() {
+            server.plugin_manager.fire_blocking(&server, &mut event);
+        }
+        if event.exp > 0 {
+            ExperienceOrbEntity::spawn(world, pos.to_f64(), event.exp as u32);
         }
     }
 }

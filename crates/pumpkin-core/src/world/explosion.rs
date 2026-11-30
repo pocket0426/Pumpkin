@@ -196,6 +196,8 @@ pub struct Explosion<'a> {
     from_wind_charge: bool,
     /// Vanilla `fire`: a third of the cleared blocks above solid ground catch fire.
     fire: bool,
+    /// Vanilla `hitPlayers`: the push each Java player gets with the explosion packet.
+    hit_players: std::sync::Mutex<Vec<(i32, Vector3<f64>)>>,
 }
 
 impl<'a> Explosion<'a> {
@@ -216,6 +218,7 @@ impl<'a> Explosion<'a> {
             sound: Sound::EntityGenericExplode,
             from_wind_charge: false,
             fire: false,
+            hit_players: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -226,6 +229,17 @@ impl<'a> Explosion<'a> {
     ) -> Self {
         self.damage_calculator = Some(calculator);
         self
+    }
+
+    /// The push the explosion packet carries for this player, if the blast reached them.
+    #[must_use]
+    pub fn player_knockback(&self, entity_id: i32) -> Option<Vector3<f64>> {
+        self.hit_players
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(id, _)| *id == entity_id)
+            .map(|(_, knockback)| *knockback)
     }
 
     /// Whether the explosion leaves fire behind, like a bed's or a ghast fireball's.
@@ -513,8 +527,6 @@ impl<'a> Explosion<'a> {
             None => &default_calc,
         };
 
-        // TODO vanilla also skips the source entity, checks `doTeamsAllowDamage`, gives redirectable projectiles
-        // the damage source's owner and calls `onExplosionHit`. `Explosion` has no source yet.
         for entity_base in entities {
             if entity_base.is_immune_to_explosion() {
                 continue;
@@ -594,13 +606,31 @@ impl<'a> Explosion<'a> {
                     Some(knockback)
                 };
                 if let Some(knockback) = knockback {
-                    // TODO vanilla sends a player's knockback in `ClientboundExplodePacket`, added to the client's
-                    // motion. Setting the motion here starts from the server's stale copy of a player's velocity.
-                    entity.add_velocity(knockback);
+                    self.push(entity_base.as_ref(), knockback);
                 }
             }
 
             self.on_explosion_hit(entity_base.as_ref());
+        }
+    }
+
+    /// Applies the blast's push. A Java player gets it with the explosion packet instead.
+    fn push(&self, entity_base: &dyn EntityBase, knockback: Vector3<f64>) {
+        let entity = entity_base.get_entity();
+        let java_player = entity_base.get_player().is_some_and(|player| {
+            matches!(player.client.as_ref(), crate::net::ClientPlatform::Java(_))
+        });
+        if java_player {
+            // Vanilla: the explosion packet carries the push and the client adds it to its
+            // own motion. A velocity packet would start from the server's stale copy of the
+            // player's motion.
+            entity.velocity.store(entity.velocity.load() + knockback);
+            self.hit_players
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((entity.entity_id, knockback));
+        } else {
+            entity.add_velocity(knockback);
         }
     }
 
@@ -763,6 +793,9 @@ impl<'a> Explosion<'a> {
                     this_entity: self.source,
                     ..Default::default()
                 };
+                let by_player = self
+                    .indirect_source()
+                    .is_some_and(|cause| cause.get_player().is_some());
                 let mut drops: Vec<(BlockPos, ItemStack)> = Vec::new();
 
                 for pos in blocks {
@@ -773,8 +806,12 @@ impl<'a> Explosion<'a> {
                     }
                     let pumpkin_block = world.block_registry.get_pumpkin_block(block.id);
 
-                    // TODO vanilla `onExplosionHit`: blocks drop XP (`spawnAfterBreak`) when the indirect source is a player.
                     if pumpkin_block.is_none_or(|s| s.should_drop_items_on_explosion()) {
+                        // Vanilla `onExplosionHit`: a player's explosion also frees the
+                        // block's experience (`spawnAfterBreak`).
+                        if by_player {
+                            crate::block::drop_experience(world, block, pos);
+                        }
                         let params = LootContextParameters {
                             block_state: Some(state),
                             // Vanilla `ORIGIN` is `Vec3.atCenterOf(pos)`.
