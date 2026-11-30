@@ -1,8 +1,9 @@
 use pumpkin_data::{
     Block,
     block_properties::{
-        CommandBlockLikeProperties, Facing, PointedDripstoneLikeProperties,
-        ScaffoldingLikeProperties, SpeleothemThickness, VerticalDirection,
+        CommandBlockLikeProperties, Facing, NetherWartLikeProperties,
+        PointedDripstoneLikeProperties, ScaffoldingLikeProperties, SpeleothemThickness,
+        VerticalDirection,
     },
     tag::{self, Taggable},
 };
@@ -590,6 +591,43 @@ pub(super) async fn test_stalagmite_breaks_and_drops_without_floor(
                     2.0,
                 )
                 .await
+        })
+        .then_succeed();
+    Ok(())
+}
+
+/// Vanilla `FoxEatBerriesGoal`: a fox walks up to a ripe sweet berry bush, waits two
+/// seconds and picks it back to age one.
+pub(super) async fn test_fox_picks_ripe_sweet_berries(
+    helper: GameTestHelper,
+) -> GameTestResult<()> {
+    build_stone_floor(&helper, 5, 5).await?;
+    let bush = BlockPos::new(3, 1, 3);
+    helper
+        .set_block_default(&BlockPos::new(3, 0, 3), &Block::GRASS_BLOCK)
+        .await?;
+    let mut props = NetherWartLikeProperties::default(&Block::SWEET_BERRY_BUSH);
+    props.age = 3;
+    helper
+        .set_block(&bush, props.to_state_id(&Block::SWEET_BERRY_BUSH))
+        .await?;
+    helper
+        .spawn_entity("minecraft:fox", &BlockPos::new(1, 1, 1))
+        .await?;
+
+    helper
+        .start_sequence()
+        .then_idle(300)
+        .then_execute(move |helper| async move {
+            helper
+                .assert_block_present(&bush, &Block::SWEET_BERRY_BUSH)
+                .await?;
+            let age =
+                NetherWartLikeProperties::from_state_id(helper.block_state_id(&bush).await).age;
+            helper.assert_true(
+                age == 1,
+                format!("expected the fox to pick the bush down to age 1, found age {age}"),
+            )
         })
         .then_succeed();
     Ok(())

@@ -6,7 +6,10 @@ use std::sync::{
 };
 
 use crossbeam::atomic::AtomicCell;
+use pumpkin_data::data_component_impl::food::ConsumableImpl;
+use pumpkin_data::data_component_impl::{EquipmentSlot, FoodImpl};
 use pumpkin_data::entity::EntityType;
+use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::Sound;
 use pumpkin_data::tag::{self, Taggable};
@@ -14,6 +17,7 @@ use pumpkin_data::world::WorldEvent;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_nbt::tag::NbtTag;
 use pumpkin_protocol::codec::var_int::VarInt;
+use pumpkin_util::math::vector3::Vector3;
 use rand::RngExt;
 use uuid::Uuid;
 
@@ -23,7 +27,9 @@ use crate::entity::ai::goal::active_target::ActiveTargetGoal;
 use crate::entity::ai::goal::avoid_entity::not_creative_or_spectator;
 use crate::entity::ai::goal::climb_on_top_of_powder_snow::ClimbOnTopOfPowderSnowGoal;
 use crate::entity::ai::goal::leap_at_target::LeapAtTargetGoal;
+use crate::entity::ai::goal::stroll_through_village::StrollThroughVillageGoal;
 use crate::entity::ai::target_match::TargetMatch;
+use crate::entity::item::ItemEntity;
 use crate::entity::mob::spawn::SpawnGroupData;
 use crate::entity::passive::tamable::is_untamed;
 use crate::entity::{
@@ -39,8 +45,8 @@ use crate::entity::{
 };
 use crate::world::World;
 use goals::{
-    DefendTrustedTargetGoal, FaceplantGoal, FoxGoal, PerchAndSearchGoal, PounceGoal,
-    SeekShelterGoal, SleepGoal, StalkPreyGoal, melee_attack,
+    DefendTrustedTargetGoal, EatBerriesGoal, FaceplantGoal, FoxGoal, PerchAndSearchGoal,
+    PounceGoal, SearchForItemsGoal, SeekShelterGoal, SleepGoal, StalkPreyGoal, melee_attack,
 };
 
 const FOX_FLEES: &[Flee] = &[
@@ -144,11 +150,16 @@ pub struct FoxEntity {
     pub trusted: AtomicCell<[Option<Uuid>; 2]>,
     /// Server-side crouch progress, the pounce waits for a full crouch.
     crouch_amount: AtomicCell<f32>,
+    /// Vanilla `ticksSinceEaten`: a held snack is eaten after thirty seconds.
+    ticks_since_eaten: AtomicI32,
 }
 
 impl FoxEntity {
     pub fn new(entity: Entity) -> Arc<Self> {
         let mob_entity = MobEntity::new(entity);
+        mob_entity.set_can_pick_up_loot(true);
+        // Vanilla `dropAllDeathLoot`: whatever is in the mouth always drops.
+        mob_entity.set_guaranteed_drop(&EquipmentSlot::MAIN_HAND);
         let fox = Self {
             mob_entity,
             ageable_data: AgeableData::default(),
@@ -156,6 +167,7 @@ impl FoxEntity {
             flags: AtomicU8::new(0),
             trusted: AtomicCell::new([None; 2]),
             crouch_amount: AtomicCell::new(0.0),
+            ticks_since_eaten: AtomicI32::new(0),
         };
         let mob_arc = Arc::new(fox);
         let mob_weak: Weak<dyn Mob> = {
@@ -167,7 +179,6 @@ impl FoxEntity {
             let goal_selector = &mob_arc.mob_entity.goals_selector;
             let not_defending: fn(&Self) -> bool = |fox| !fox.is_defending();
 
-            // TODO: StrollThroughVillageGoal(9), EatBerriesGoal(10), SearchForItemsGoal(11).
             goal_selector.add_goal(
                 0,
                 Box::new(FoxGoal::new(SwimGoal::default()).on_start(Self::clear_states)),
@@ -196,8 +207,23 @@ impl FoxEntity {
                         .on_start(Self::clear_states),
                 ),
             );
+            goal_selector.add_goal(
+                9,
+                Box::new(
+                    FoxGoal::new(StrollThroughVillageGoal::new(200))
+                        .gated(|fox| {
+                            !fox.is_sleeping()
+                                && !fox.is_sitting()
+                                && !fox.is_defending()
+                                && fox.mob_entity.get_target().is_none()
+                        })
+                        .on_start(Self::clear_states),
+                ),
+            );
+            goal_selector.add_goal(10, Box::new(EatBerriesGoal::new(1.2, 12, 1)));
             goal_selector.add_goal(10, Box::new(LeapAtTargetGoal::new(0.4)));
             goal_selector.add_goal(11, Box::new(WanderAroundGoal::water_avoiding(1.0)));
+            goal_selector.add_goal(11, Box::new(SearchForItemsGoal));
             goal_selector.add_goal(
                 12,
                 Box::new(
@@ -375,6 +401,94 @@ impl FoxEntity {
         self.crouch_amount.store(crouch);
     }
 
+    /// Vanilla `canMove`.
+    #[must_use]
+    pub fn can_move(&self) -> bool {
+        !self.is_sleeping() && !self.is_sitting() && !self.is_faceplanted()
+    }
+
+    #[must_use]
+    pub fn main_hand_item(&self) -> ItemStack {
+        self.mob_entity
+            .living_entity
+            .entity_equipment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&EquipmentSlot::MAIN_HAND)
+    }
+
+    /// Vanilla `isConsumableFood`.
+    fn is_consumable_food(stack: &ItemStack) -> bool {
+        stack.get_data_component::<FoodImpl>().is_some()
+            && stack.get_data_component::<ConsumableImpl>().is_some()
+    }
+
+    /// Vanilla `canEat`.
+    fn can_eat(&self, stack: &ItemStack) -> bool {
+        Self::is_consumable_food(stack)
+            && self.mob_entity.get_target().is_none()
+            && self.get_entity().on_ground.load(Ordering::Relaxed)
+            && !self.is_sleeping()
+    }
+
+    /// Vanilla `aiStep`: chews on a held snack, then swallows it.
+    fn tick_eating(&self) {
+        let ticks = self.ticks_since_eaten.fetch_add(1, Ordering::Relaxed) + 1;
+        let stack = self.main_hand_item();
+        if !self.can_eat(&stack) {
+            return;
+        }
+        if ticks > 600 {
+            let left = self
+                .mob_entity
+                .living_entity
+                .finish_using_item_as_mob(self, stack);
+            self.mob_entity
+                .set_item_slot(&EquipmentSlot::MAIN_HAND, left);
+            self.ticks_since_eaten.store(0, Ordering::Relaxed);
+        } else if ticks > 560 && rand::random::<f32>() < 0.1 {
+            self.play_eating_sound();
+            let entity = self.get_entity();
+            entity.world.load().send_entity_status(
+                entity,
+                pumpkin_data::entity_status::EntityStatus::FoxEat,
+                pumpkin_protocol::bedrock::server::ActorEventID::None,
+            );
+        }
+    }
+
+    /// Vanilla `spitOutItem`: tossed a block ahead, out of reach for two seconds.
+    fn spit_out_item(&self, stack: ItemStack) {
+        if stack.is_empty() {
+            return;
+        }
+        let entity = self.get_entity();
+        let (yaw, pitch) = (
+            f64::from(entity.yaw.load()).to_radians(),
+            f64::from(entity.pitch.load()).to_radians(),
+        );
+        let look = Vector3::new(-yaw.sin() * pitch.cos(), 0.0, yaw.cos() * pitch.cos());
+        let world = entity.world.load_full();
+        let item = ItemEntity::new(
+            Entity::new(
+                world.clone(),
+                entity.pos.load() + Vector3::new(look.x, 1.0, look.z),
+                &EntityType::ITEM,
+            ),
+            stack,
+        );
+        item.set_pickup_delay(40);
+        item.set_thrower(entity.entity_uuid);
+        entity.play_sound(Sound::EntityFoxSpit);
+        world.spawn_entity(Arc::new(item));
+    }
+
+    /// Vanilla `Fox.setItemSlot` callers that fill the mouth: the item is the fox's to lose.
+    pub fn hold(&self, stack: ItemStack) {
+        self.mob_entity
+            .set_item_slot_and_drop_when_killed(&EquipmentSlot::MAIN_HAND, stack);
+    }
+
     pub fn clear_states(&self) {
         self.set_interested(false);
         self.set_crouching(false);
@@ -440,9 +554,71 @@ impl Mob for FoxEntity {
             && self.mob_entity.can_pick_up_loot()
     }
 
-    // Needs fox eating first.
-    fn wants_to_pick_up(&self, _stack: &ItemStack) -> bool {
-        false
+    /// Vanilla `canHoldItem`: an empty mouth takes anything, a full one only trades up to food.
+    fn can_hold_item(&self, stack: &ItemStack) -> bool {
+        let held = self.main_hand_item();
+        held.is_empty()
+            || (self.ticks_since_eaten.load(Ordering::Relaxed) > 0
+                && Self::is_consumable_food(stack)
+                && !Self::is_consumable_food(&held))
+    }
+
+    /// Vanilla `pickUpItem`: keeps one, drops the rest of the stack and spits out the old item.
+    fn pick_up_item(&self, item: &ItemEntity) {
+        let stack = item
+            .get_item_stack()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if !self.can_hold_item(&stack) {
+            return;
+        }
+        let count = stack.item_count;
+        let Some(mut taken) = self
+            .mob_entity
+            .living_entity
+            .pick_up_from(item, count, |ground| ground.split(count))
+        else {
+            return;
+        };
+        if taken.item_count > 1 {
+            self.get_entity()
+                .spawn_at_location(taken.split(taken.item_count - 1));
+        }
+        self.spit_out_item(self.main_hand_item());
+        self.hold(taken);
+        self.ticks_since_eaten.store(0, Ordering::Relaxed);
+    }
+
+    /// Vanilla `populateDefaultEquipmentSlots`: one fox in five spawns carrying something.
+    fn populate_default_equipment_slots(
+        &self,
+        _world: &Arc<World>,
+        _difficulty: &crate::entity::mob::equipment::RegionalDifficulty,
+    ) {
+        if rand::random::<f32>() >= 0.2 {
+            return;
+        }
+        let roll = rand::random::<f32>();
+        let item = if roll < 0.05 {
+            &Item::EMERALD
+        } else if roll < 0.2 {
+            &Item::EGG
+        } else if roll < 0.4 {
+            if rand::random::<bool>() {
+                &Item::RABBIT_FOOT
+            } else {
+                &Item::RABBIT_HIDE
+            }
+        } else if roll < 0.6 {
+            &Item::WHEAT
+        } else if roll < 0.8 {
+            &Item::LEATHER
+        } else {
+            &Item::FEATHER
+        };
+        self.mob_entity
+            .set_item_slot(&EquipmentSlot::MAIN_HAND, ItemStack::new(1, item));
     }
 
     fn finalize_spawn(
@@ -476,6 +652,11 @@ impl Mob for FoxEntity {
             self.set_age(BABY_START_AGE);
         }
         self.set_target_goals();
+        let difficulty = crate::entity::mob::equipment::RegionalDifficulty::at(
+            world,
+            self.get_entity().pos.load(),
+        );
+        self.populate_default_equipment_slots(world, &difficulty);
         self.mob_entity.finalize_spawn_base();
         Some(SpawnGroupData::Fox {
             variant,
@@ -484,14 +665,15 @@ impl Mob for FoxEntity {
     }
 
     fn mob_tick(&self, _caller: &dyn EntityBase) {
+        if self.get_entity().is_alive() && !self.mob_entity.is_no_ai() {
+            self.tick_eating();
+        }
         // Vanilla `aiStep`: a sleeping fox neither jumps nor drifts.
         if self.is_sleeping() || !self.get_entity().is_alive() {
             let living = &self.mob_entity.living_entity;
             living.jumping.store(false, Ordering::Relaxed);
             let input = living.movement_input.load();
-            living
-                .movement_input
-                .store(pumpkin_util::math::vector3::Vector3::new(0.0, input.y, 0.0));
+            living.movement_input.store(Vector3::new(0.0, input.y, 0.0));
         }
         // Vanilla `aiStep`: a lost target ends the stalk.
         if !self.mob_entity.is_no_ai()
@@ -599,5 +781,131 @@ impl Mob for FoxEntity {
 
     fn mob_interact(&self, player: &Arc<Player>, item_stack: &mut ItemStack) -> bool {
         self.animal_interact(player, item_stack)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::ai::test_support::world;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const HOME: Vector3<f64> = Vector3::new(0.5, 64.0, 0.5);
+
+    fn fox(world: &Arc<World>) -> Arc<FoxEntity> {
+        let fox = FoxEntity::new(Entity::new(world.clone(), HOME, &EntityType::FOX));
+        world.spawn_entity(fox.clone());
+        fox
+    }
+
+    fn ground_item(world: &Arc<World>, stack: ItemStack) -> Arc<ItemEntity> {
+        let item = Arc::new(ItemEntity::new(
+            Entity::new(world.clone(), HOME, &EntityType::ITEM),
+            stack,
+        ));
+        world.spawn_entity(item.clone());
+        item
+    }
+
+    /// Item entities lying in the world, as (item, count, pickup delay, thrower).
+    fn items_on_the_ground(world: &World) -> Vec<(&'static str, u8, u8, Option<Uuid>)> {
+        let mut found: Vec<_> = world
+            .entities
+            .load()
+            .iter()
+            .filter(|entity| !entity.get_entity().is_removed())
+            .filter_map(|entity| {
+                let item = entity.get_item_entity()?;
+                let stack = item
+                    .get_item_stack()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                Some((
+                    stack.item.registry_key,
+                    stack.item_count,
+                    item.get_pickup_delay(),
+                    item.get_thrower(),
+                ))
+            })
+            .collect();
+        found.sort_unstable();
+        found
+    }
+
+    #[tokio::test]
+    async fn a_fox_spits_its_item_out_for_food_and_keeps_one_of_the_stack() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let fox = fox(&world);
+        fox.hold(ItemStack::new(1, &Item::FEATHER));
+        let berries = ItemStack::new(3, &Item::SWEET_BERRIES);
+
+        // Vanilla `ticksSinceEaten > 0`: nothing is traded the tick an item was taken.
+        let just_fed = fox.can_hold_item(&berries);
+        fox.ticks_since_eaten.store(1, Ordering::Relaxed);
+        let trades_up = fox.can_hold_item(&berries);
+        let keeps_feather_over_egg = !fox.can_hold_item(&ItemStack::new(1, &Item::EGG));
+
+        let item = ground_item(&world, berries);
+        fox.pick_up_item(&item);
+        let held = fox.main_hand_item();
+        let keeps_food = !fox.can_hold_item(&ItemStack::new(1, &Item::CHICKEN));
+        let ticks = fox.ticks_since_eaten.load(Ordering::Relaxed);
+        let ground = items_on_the_ground(&world);
+        let uuid = fox.get_entity().entity_uuid;
+        world.level.shutdown().await;
+
+        assert!(!just_fed);
+        assert!(trades_up);
+        assert!(keeps_feather_over_egg);
+        assert_eq!(
+            (held.item.registry_key, held.item_count),
+            ("sweet_berries", 1)
+        );
+        assert!(keeps_food, "food is not traded for other food");
+        assert_eq!(ticks, 0);
+        assert_eq!(
+            ground,
+            vec![
+                ("feather", 1, 40, Some(uuid)),
+                ("sweet_berries", 2, ItemEntity::DEFAULT_PICKUP_DELAY, None),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_fox_swallows_held_food_after_thirty_seconds_on_the_ground() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let fox = fox(&world);
+        fox.hold(ItemStack::new(1, &Item::SWEET_BERRIES));
+        fox.get_entity().on_ground.store(true, Ordering::Relaxed);
+
+        fox.ticks_since_eaten.store(599, Ordering::Relaxed);
+        fox.tick_eating();
+        let still_chewing = !fox.main_hand_item().is_empty();
+        fox.set_sleeping(true);
+        fox.tick_eating();
+        let asleep_keeps_it = !fox.main_hand_item().is_empty();
+        fox.set_sleeping(false);
+        fox.tick_eating();
+        let swallowed = fox.main_hand_item().is_empty();
+        let ticks = fox.ticks_since_eaten.load(Ordering::Relaxed);
+
+        fox.hold(ItemStack::new(1, &Item::FEATHER));
+        fox.ticks_since_eaten.store(700, Ordering::Relaxed);
+        fox.tick_eating();
+        let feather_kept = !fox.main_hand_item().is_empty();
+        world.level.shutdown().await;
+
+        assert!(still_chewing, "600 ticks are not yet more than 600");
+        assert!(asleep_keeps_it);
+        assert!(swallowed);
+        assert_eq!(ticks, 0);
+        assert!(feather_kept, "only food is eaten");
+        Ok(())
     }
 }

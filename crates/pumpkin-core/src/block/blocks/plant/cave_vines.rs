@@ -33,11 +33,68 @@ impl CaveVinesBlock {
         support_state.is_side_solid(BlockDirection::Down)
     }
 
+    /// Vanilla `CaveVines.hasGlowBerries`.
+    #[must_use]
+    pub fn has_glow_berries(block: &Block, state_id: BlockStateId) -> bool {
+        if block == &Block::CAVE_VINES {
+            CaveVinesLikeProperties::from_state_id(state_id).berries
+        } else {
+            block == &Block::CAVE_VINES_PLANT
+                && CaveVinesPlantLikeProperties::from_state_id(state_id).berries
+        }
+    }
+
+    /// Vanilla `CaveVines.use`: `picker` harvests the berries. False when there were none.
+    pub fn pick_berries(
+        world: &std::sync::Arc<crate::world::World>,
+        pos: &BlockPos,
+        picker: &dyn crate::entity::EntityBase,
+    ) -> bool {
+        let (block, state) = world.get_block_and_state(pos);
+        let state_id = state.id;
+        let picked = if block == &Block::CAVE_VINES {
+            let mut props = CaveVinesLikeProperties::from_state_id(state_id);
+            props.berries.then(|| {
+                props.berries = false;
+                props.to_state_id(block)
+            })
+        } else if block == &Block::CAVE_VINES_PLANT {
+            let mut props = CaveVinesPlantLikeProperties::from_state_id(state_id);
+            props.berries.then(|| {
+                props.berries = false;
+                props.to_state_id(block)
+            })
+        } else {
+            None
+        };
+        let Some(picked) = picked else {
+            return false;
+        };
+        Self::drop_berries(world, pos, state_id, picker);
+        let pitch = rand::rng().random_range(0.8f32..1.2f32);
+        world.play_sound_fine(
+            Sound::BlockCaveVinesPickBerries,
+            SoundCategory::Blocks,
+            &pos.to_centered_f64(),
+            1.0,
+            pitch,
+        );
+        world.set_block_state(pos, picked, BlockFlags::NOTIFY_LISTENERS);
+        world.emit_game_event_with_context(
+            pumpkin_data::game_event::GameEvent::BlockChange.name(),
+            pos.to_centered_f64(),
+            &crate::world::game_event::GameEventContext {
+                source_entity: Some(picker),
+            },
+        );
+        true
+    }
+
     fn drop_berries(
         world: &std::sync::Arc<crate::world::World>,
         pos: &BlockPos,
         state_id: BlockStateId,
-        player: &crate::entity::player::Player,
+        picker: &dyn crate::entity::EntityBase,
     ) {
         let drops = world
             .get_loot_table("minecraft:harvest/cave_vine")
@@ -48,7 +105,7 @@ impl CaveVinesBlock {
                         world: Some(world),
                         position: Some(pos.to_centered_f64()),
                         block_state: Some(pumpkin_data::BlockState::from_id(state_id)),
-                        this_entity: Some(player as &dyn crate::entity::EntityBase),
+                        this_entity: Some(picker),
                         ..Default::default()
                     };
                     crate::world::loot::generate_loot_from_handle(&handle, rand::random(), &params)
@@ -170,7 +227,7 @@ impl BlockBehaviour for CaveVinesBlock {
             let mut props = CaveVinesLikeProperties::from_state_id(state_id);
             if props.berries {
                 props.berries = false;
-                Self::drop_berries(args.world, args.position, state_id, args.player);
+                Self::drop_berries(args.world, args.position, state_id, args.player.as_ref());
                 let pitch = rand::rng().random_range(0.8f32..1.2f32);
                 args.world.play_sound_fine(
                     Sound::BlockCaveVinesPickBerries,
@@ -190,7 +247,7 @@ impl BlockBehaviour for CaveVinesBlock {
             let mut props = CaveVinesPlantLikeProperties::from_state_id(state_id);
             if props.berries {
                 props.berries = false;
-                Self::drop_berries(args.world, args.position, state_id, args.player);
+                Self::drop_berries(args.world, args.position, state_id, args.player.as_ref());
                 let pitch = rand::rng().random_range(0.8f32..1.2f32);
                 args.world.play_sound_fine(
                     Sound::BlockCaveVinesPickBerries,

@@ -4788,24 +4788,7 @@ impl EntityBase for LivingEntity {
                     });
                 }
 
-                if let Some(stew) = item
-                    .get_data_component::<pumpkin_data::data_component_impl::SuspiciousStewEffectsImpl>()
-                {
-                    for entry in stew.effects.iter() {
-                        if let Some(effect_type) = StatusEffect::from_minecraft_name(&entry.effect)
-                        {
-                            self.add_effect(Effect {
-                                effect_type,
-                                duration: entry.duration,
-                                amplifier: 0,
-                                ambient: false,
-                                show_particles: true,
-                                show_icon: true,
-                                blend: false,
-                            });
-                        }
-                    }
-                }
+                self.apply_suspicious_stew_effects(item);
 
                 if let Some(player) = caller.get_player() {
                     player.trigger_advancement(
@@ -4981,6 +4964,53 @@ impl LivingEntity {
         let efficiency = self.get_attribute_value(&Attributes::MOVEMENT_EFFICIENCY) as f32;
         let super_factor = self.entity.get_block_speed_factor();
         super_factor + efficiency * (1.0 - super_factor)
+    }
+
+    /// Vanilla `ItemStack.finishUsingItem` for a mob eating `stack` out of hand: the consume
+    /// sound and effects, one item used up, and what is left to hold.
+    pub(crate) fn finish_using_item_as_mob(
+        &self,
+        caller: &dyn EntityBase,
+        mut stack: ItemStack,
+    ) -> ItemStack {
+        let item = stack.clone();
+        if item.get_data_component::<ConsumableImpl>().is_some() {
+            self.play_consume_sound(caller, &item);
+        }
+        self.apply_consumable_effects(caller, &item);
+        self.apply_suspicious_stew_effects(&item);
+        self.entity
+            .emit_own_game_event(caller, pumpkin_data::game_event::GameEvent::Eat);
+        let count_before = stack.item_count;
+        stack.decrement(1);
+        // Vanilla hands a mob's extra remainders to a no-op `handleExtraItemsCreatedOnUse`.
+        match item.get_data_component::<UseRemainderImpl>() {
+            Some(use_remainder) => {
+                use_remainder.convert_into_remainder(stack, count_before, false, |_| {})
+            }
+            None => stack,
+        }
+    }
+
+    fn apply_suspicious_stew_effects(&self, item: &ItemStack) {
+        let Some(stew) = item
+            .get_data_component::<pumpkin_data::data_component_impl::SuspiciousStewEffectsImpl>()
+        else {
+            return;
+        };
+        for entry in stew.effects.iter() {
+            if let Some(effect_type) = StatusEffect::from_minecraft_name(&entry.effect) {
+                self.add_effect(Effect {
+                    effect_type,
+                    duration: entry.duration,
+                    amplifier: 0,
+                    ambient: false,
+                    show_particles: true,
+                    show_icon: true,
+                    blend: false,
+                });
+            }
+        }
     }
 
     fn play_consume_sound(&self, caller: &dyn EntityBase, item: &ItemStack) {

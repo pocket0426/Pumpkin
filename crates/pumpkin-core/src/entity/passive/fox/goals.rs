@@ -3,18 +3,26 @@
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Weak};
 
-use pumpkin_data::Block;
+use pumpkin_data::block_properties::NetherWartLikeProperties;
 use pumpkin_data::entity::EntityType;
+use pumpkin_data::game_event::GameEvent;
+use pumpkin_data::item::Item;
+use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::Sound;
+use pumpkin_data::{Block, BlockStateId};
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::math::{rot_lerp, signum};
+use pumpkin_world::world::BlockFlags;
 use rand::RngExt;
 
 use super::{FoxEntity, as_fox};
+use crate::block::blocks::plant::cave_vines::CaveVinesBlock;
 use crate::entity::EntityBase;
+use crate::entity::ai::goal::ParentHandle;
 use crate::entity::ai::goal::flee_sun::FleeSunGoal;
 use crate::entity::ai::goal::melee_attack::MeleeAttackGoal;
+use crate::entity::ai::goal::move_to_target_pos::{MoveToTargetPos, MoveToTargetPosGoal};
 use crate::entity::ai::goal::track_target::TrackTargetGoal;
 use crate::entity::ai::goal::{Controls, Goal, GoalReach, to_goal_ticks};
 use crate::entity::ai::pathfinder::NavigatorGoal;
@@ -22,6 +30,7 @@ use crate::entity::ai::target_predicate::TargetPredicate;
 use crate::entity::mob::Mob;
 use crate::entity::mob::neutral::find_by_uuid;
 use crate::plugin::api::events::entity::entity_target::TargetReason;
+use crate::world::World;
 
 type FoxCheck = fn(&FoxEntity) -> bool;
 
@@ -835,6 +844,217 @@ impl Goal for PerchAndSearchGoal {
     }
 }
 
+/// Items a fox goes after: alive and free to pick up.
+fn wanted_items(mob: &dyn Mob) -> Vec<Arc<dyn EntityBase>> {
+    let entity = mob.get_entity();
+    let area = entity.bounding_box.load().expand(8.0, 8.0, 8.0);
+    entity
+        .world
+        .load()
+        .get_entities_of_type_at_box(&area, |entity_type| entity_type == &EntityType::ITEM)
+        .into_iter()
+        .filter(|candidate| {
+            candidate.get_entity().is_alive()
+                && candidate
+                    .get_item_entity()
+                    .is_some_and(|item| item.get_pickup_delay() == 0)
+        })
+        .collect()
+}
+
+/// Vanilla `FoxSearchForItemsGoal`: an empty-mouthed fox trots to a dropped item.
+pub struct SearchForItemsGoal;
+
+impl SearchForItemsGoal {
+    fn move_to_first(mob: &dyn Mob, items: &[Arc<dyn EntityBase>]) {
+        let Some(item) = items.first() else {
+            return;
+        };
+        mob.get_mob_entity()
+            .steered()
+            .navigator()
+            .set_progress(NavigatorGoal::new(
+                mob.get_entity().pos.load(),
+                item.get_entity().pos.load(),
+                1.2,
+            ));
+    }
+}
+
+impl Goal for SearchForItemsGoal {
+    fn can_start(&mut self, mob: &dyn Mob) -> bool {
+        let Some(fox) = as_fox(mob) else {
+            return false;
+        };
+        let mob_entity = mob.get_mob_entity();
+        fox.main_hand_item().is_empty()
+            && mob_entity.get_target().is_none()
+            && mob_entity.living_entity.get_last_hurt_by_mob().is_none()
+            && fox.can_move()
+            && mob.get_random().random_range(0..to_goal_ticks(10)) == 0
+            && !wanted_items(mob).is_empty()
+    }
+
+    fn start(&mut self, mob: &dyn Mob) {
+        Self::move_to_first(mob, &wanted_items(mob));
+    }
+
+    fn tick(&mut self, mob: &dyn Mob) {
+        if as_fox(mob).is_some_and(|fox| fox.main_hand_item().is_empty()) {
+            Self::move_to_first(mob, &wanted_items(mob));
+        }
+    }
+
+    fn controls(&self) -> Controls {
+        Controls::MOVE
+    }
+
+    fn tick_reach(&self, _mob: &dyn Mob, _running: bool) -> Option<GoalReach> {
+        Some(GoalReach {
+            entities: 8.0,
+            speed: 1.2,
+            ..GoalReach::default()
+        })
+    }
+}
+
+/// Vanilla `FoxEatBerriesGoal.isValidTarget`: a ripe berry bush or berried cave vines.
+struct BerryTarget;
+
+static BERRY_TARGET: BerryTarget = BerryTarget;
+
+impl MoveToTargetPos for BerryTarget {
+    fn is_target_pos(&self, world: &World, block_pos: BlockPos) -> bool {
+        let (block, state) = world.get_block_and_state(&block_pos);
+        (block == &Block::SWEET_BERRY_BUSH
+            && NetherWartLikeProperties::from_state_id(state.id).age >= 2)
+            || CaveVinesBlock::has_glow_berries(block, state.id)
+    }
+
+    fn get_desired_distance_to_target(&self) -> f64 {
+        2.0
+    }
+
+    fn should_recalculate_path(&self, trying_time: i32) -> bool {
+        trying_time % 100 == 0
+    }
+}
+
+/// Vanilla `FoxEatBerriesGoal`: walks to berries, waits two seconds, then picks them.
+pub struct EatBerriesGoal {
+    move_to_block: MoveToTargetPosGoal<BerryTarget>,
+    ticks_waited: i32,
+}
+
+impl EatBerriesGoal {
+    #[must_use]
+    pub fn new(speed: f64, range: i32, max_y_difference: i32) -> Self {
+        Self {
+            move_to_block: MoveToTargetPosGoal::new(
+                ParentHandle::from_static(&BERRY_TARGET),
+                speed,
+                range,
+                max_y_difference,
+            ),
+            ticks_waited: 0,
+        }
+    }
+
+    /// Vanilla `onReachedTarget`.
+    fn pick(&self, mob: &dyn Mob, fox: &FoxEntity) {
+        let world = mob.get_entity().world.load_full();
+        if !world.level_info.load().game_rules.mob_griefing {
+            return;
+        }
+        let pos = self.move_to_block.target_pos;
+        let (block, state) = world.get_block_and_state(&pos);
+        if block == &Block::SWEET_BERRY_BUSH {
+            Self::pick_sweet_berries(&world, pos, state.id, fox);
+        } else if CaveVinesBlock::has_glow_berries(block, state.id) {
+            CaveVinesBlock::pick_berries(&world, &pos, mob);
+        }
+    }
+
+    /// Vanilla `pickSweetBerries`: one berry goes into an empty mouth, the rest drop.
+    fn pick_sweet_berries(
+        world: &Arc<World>,
+        pos: BlockPos,
+        state_id: BlockStateId,
+        fox: &FoxEntity,
+    ) {
+        let mut props = NetherWartLikeProperties::from_state_id(state_id);
+        let mut count = sweet_berry_count(props.age, rand::random_range(0..2));
+        if fox.main_hand_item().is_empty() {
+            fox.hold(ItemStack::new(1, &Item::SWEET_BERRIES));
+            count -= 1;
+        }
+        if count > 0 {
+            world.drop_stack(&pos, ItemStack::new(count, &Item::SWEET_BERRIES));
+        }
+        let entity = fox.get_entity();
+        entity.play_sound(Sound::BlockSweetBerryBushPickBerries);
+        props.age = 1;
+        world.set_block_state(
+            &pos,
+            props.to_state_id(&Block::SWEET_BERRY_BUSH),
+            BlockFlags::NOTIFY_LISTENERS,
+        );
+        world.emit_game_event_with_context(
+            GameEvent::BlockChange.name(),
+            pos.to_centered_f64(),
+            &crate::world::game_event::GameEventContext {
+                source_entity: Some(fox),
+            },
+        );
+    }
+}
+
+/// Vanilla `1 + nextInt(2) + (age == 3 ? 1 : 0)`.
+const fn sweet_berry_count(age: u8, roll: u8) -> u8 {
+    1 + roll + (age == 3) as u8
+}
+
+impl Goal for EatBerriesGoal {
+    fn can_start(&mut self, mob: &dyn Mob) -> bool {
+        as_fox(mob).is_some_and(|fox| !fox.is_sleeping()) && self.move_to_block.can_start(mob)
+    }
+
+    fn should_continue(&mut self, mob: &dyn Mob) -> bool {
+        self.move_to_block.should_continue(mob)
+    }
+
+    fn start(&mut self, mob: &dyn Mob) {
+        self.ticks_waited = 0;
+        if let Some(fox) = as_fox(mob) {
+            fox.set_sitting(false);
+        }
+        self.move_to_block.start(mob);
+    }
+
+    fn tick(&mut self, mob: &dyn Mob) {
+        if self.move_to_block.is_reached_target() {
+            if self.ticks_waited >= 40 {
+                if let Some(fox) = as_fox(mob) {
+                    self.pick(mob, fox);
+                }
+            } else {
+                self.ticks_waited += 1;
+            }
+        } else if mob.get_random().random::<f32>() < 0.05 {
+            mob.get_entity().play_sound(Sound::EntityFoxSniff);
+        }
+        self.move_to_block.tick(mob);
+    }
+
+    fn should_run_every_tick(&self) -> bool {
+        self.move_to_block.should_run_every_tick()
+    }
+
+    fn controls(&self) -> Controls {
+        self.move_to_block.controls()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -950,6 +1170,51 @@ mod tests {
         assert!(by_chicken);
         assert!(by_cow, "anything not sneaking or asleep counts");
         assert!(!by_sneaking_cow);
+        Ok(())
+    }
+
+    #[test]
+    fn a_fully_grown_bush_gives_one_more_berry() {
+        assert_eq!(sweet_berry_count(2, 0), 1);
+        assert_eq!(sweet_berry_count(2, 1), 2);
+        assert_eq!(sweet_berry_count(3, 0), 2);
+        assert_eq!(sweet_berry_count(3, 1), 3);
+    }
+
+    #[tokio::test]
+    async fn an_empty_mouthed_fox_goes_for_a_dropped_item_once_it_can_be_taken() -> TestResult {
+        use crate::entity::item::ItemEntity;
+
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let fox = FoxEntity::new(Entity::new(world.clone(), HOME, &EntityType::FOX));
+        world.spawn_entity(fox.clone());
+        let nothing_around = wanted_items(&*fox).len();
+        let item = Arc::new(ItemEntity::new(
+            Entity::new(
+                world.clone(),
+                Vector3::new(4.5, 64.0, 0.5),
+                &EntityType::ITEM,
+            ),
+            ItemStack::new(1, &Item::FEATHER),
+        ));
+        world.spawn_entity(item.clone());
+        let still_delayed = wanted_items(&*fox).len();
+        item.set_pickup_delay(0);
+        let ready = wanted_items(&*fox).len();
+
+        let mut goal = SearchForItemsGoal;
+        let started = (0..200).any(|_| goal.can_start(&*fox));
+        goal.start(&*fox);
+        let walking = !fox.is_navigator_idle();
+        fox.hold(ItemStack::new(1, &Item::EGG));
+        let full_mouth = (0..200).any(|_| goal.can_start(&*fox));
+        world.level.shutdown().await;
+
+        assert_eq!((nothing_around, still_delayed, ready), (0, 0, 1));
+        assert!(started);
+        assert!(walking);
+        assert!(!full_mouth);
         Ok(())
     }
 }
