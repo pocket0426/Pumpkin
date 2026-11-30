@@ -56,6 +56,19 @@ impl FleeSunGoal {
     }
 }
 
+impl FleeSunGoal {
+    /// Vanilla `setWantedPos`: remembers a hide spot, if one turns up.
+    pub fn set_wanted_pos(&mut self, mob: &dyn Mob) -> bool {
+        let Some(pos) = Self::find_hide_pos(mob) else {
+            return false;
+        };
+        self.wanted_x = pos.x;
+        self.wanted_y = pos.y;
+        self.wanted_z = pos.z;
+        true
+    }
+}
+
 impl Goal for FleeSunGoal {
     fn can_start(&mut self, mob: &dyn Mob) -> bool {
         if mob.get_mob_entity().get_target().is_some() {
@@ -72,14 +85,7 @@ impl Goal for FleeSunGoal {
             return false;
         }
 
-        if let Some(pos) = Self::find_hide_pos(mob) {
-            self.wanted_x = pos.x;
-            self.wanted_y = pos.y;
-            self.wanted_z = pos.z;
-            true
-        } else {
-            false
-        }
+        self.set_wanted_pos(mob)
     }
 
     fn should_continue(&mut self, mob: &dyn Mob) -> bool {

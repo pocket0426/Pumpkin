@@ -21,6 +21,7 @@ use crate::entity::ai::behavior::fleeing::{self, Flee};
 use crate::entity::ai::behavior::hunting::{self, Hunt};
 use crate::entity::ai::goal::active_target::ActiveTargetGoal;
 use crate::entity::ai::goal::avoid_entity::not_creative_or_spectator;
+use crate::entity::ai::goal::climb_on_top_of_powder_snow::ClimbOnTopOfPowderSnowGoal;
 use crate::entity::ai::goal::leap_at_target::LeapAtTargetGoal;
 use crate::entity::ai::target_match::TargetMatch;
 use crate::entity::mob::spawn::SpawnGroupData;
@@ -38,7 +39,8 @@ use crate::entity::{
 };
 use crate::world::World;
 use goals::{
-    DefendTrustedTargetGoal, FaceplantGoal, FoxGoal, PounceGoal, StalkPreyGoal, melee_attack,
+    DefendTrustedTargetGoal, FaceplantGoal, FoxGoal, PerchAndSearchGoal, PounceGoal,
+    SeekShelterGoal, SleepGoal, StalkPreyGoal, melee_attack,
 };
 
 const FOX_FLEES: &[Flee] = &[
@@ -165,13 +167,12 @@ impl FoxEntity {
             let goal_selector = &mob_arc.mob_entity.goals_selector;
             let not_defending: fn(&Self) -> bool = |fox| !fox.is_defending();
 
-            // TODO: ClimbOnTopOfPowderSnowGoal(0), SeekShelterGoal(6), SleepGoal(7),
-            // StrollThroughVillageGoal(9), EatBerriesGoal(10), SearchForItemsGoal(11),
-            // PerchAndSearchGoal(13).
+            // TODO: StrollThroughVillageGoal(9), EatBerriesGoal(10), SearchForItemsGoal(11).
             goal_selector.add_goal(
                 0,
                 Box::new(FoxGoal::new(SwimGoal::default()).on_start(Self::clear_states)),
             );
+            goal_selector.add_goal(0, Box::new(ClimbOnTopOfPowderSnowGoal));
             goal_selector.add_goal(1, Box::new(FaceplantGoal::default()));
             goal_selector.add_goal(
                 2,
@@ -184,7 +185,9 @@ impl FoxEntity {
             fleeing::apply(goal_selector, FOX_FLEES);
             goal_selector.add_goal(5, Box::new(StalkPreyGoal));
             goal_selector.add_goal(6, Box::new(PounceGoal));
+            goal_selector.add_goal(6, Box::new(SeekShelterGoal::new(1.25)));
             goal_selector.add_goal(7, Box::new(melee_attack(1.2)));
+            goal_selector.add_goal(7, Box::new(SleepGoal::new()));
             goal_selector.add_goal(
                 8,
                 Box::new(
@@ -206,6 +209,7 @@ impl FoxEntity {
                     .gated(|fox| !fox.is_faceplanted() && !fox.is_interested()),
                 ),
             );
+            goal_selector.add_goal(13, Box::new(PerchAndSearchGoal::default()));
 
             mob_arc
                 .mob_entity
@@ -480,6 +484,15 @@ impl Mob for FoxEntity {
     }
 
     fn mob_tick(&self, _caller: &dyn EntityBase) {
+        // Vanilla `aiStep`: a sleeping fox neither jumps nor drifts.
+        if self.is_sleeping() || !self.get_entity().is_alive() {
+            let living = &self.mob_entity.living_entity;
+            living.jumping.store(false, Ordering::Relaxed);
+            let input = living.movement_input.load();
+            living
+                .movement_input
+                .store(pumpkin_util::math::vector3::Vector3::new(0.0, input.y, 0.0));
+        }
         // Vanilla `aiStep`: a lost target ends the stalk.
         if !self.mob_entity.is_no_ai()
             && (self.is_crouching() || self.is_interested())

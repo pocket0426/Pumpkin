@@ -13,6 +13,7 @@ use rand::RngExt;
 
 use super::{FoxEntity, as_fox};
 use crate::entity::EntityBase;
+use crate::entity::ai::goal::flee_sun::FleeSunGoal;
 use crate::entity::ai::goal::melee_attack::MeleeAttackGoal;
 use crate::entity::ai::goal::track_target::TrackTargetGoal;
 use crate::entity::ai::goal::{Controls, Goal, GoalReach, to_goal_ticks};
@@ -537,5 +538,418 @@ impl Goal for PounceGoal {
 
     fn controls(&self) -> Controls {
         Controls::MOVE | Controls::JUMP
+    }
+}
+
+/// Vanilla `FoxAlertableEntitiesSelector`: who keeps a fox from settling down.
+fn is_alerting(fox: &FoxEntity, candidate: &dyn EntityBase) -> bool {
+    let entity = candidate.get_entity();
+    let entity_type = entity.entity_type;
+    if entity_type == &EntityType::FOX {
+        return false;
+    }
+    let mob = candidate.get_mob();
+    if entity_type == &EntityType::CHICKEN
+        || entity_type == &EntityType::RABBIT
+        || mob.is_some_and(Mob::is_monster_class)
+    {
+        return true;
+    }
+    if let Some(tamable) = mob.filter(|mob| mob.as_tamable().is_some()) {
+        return !tamable.is_tamed();
+    }
+    let player = candidate.get_player();
+    if player.is_some_and(|player| player.is_spectator() || player.is_creative())
+        || fox.trusts(entity.entity_uuid)
+    {
+        return false;
+    }
+    !player.is_some_and(crate::entity::player::Player::is_sleeping) && !entity.is_sneaking()
+}
+
+/// Reach of the alert scan, as vanilla inflates the fox's box.
+const ALERT_RANGE: f64 = 12.0;
+
+/// Vanilla `FoxBehaviorGoal.alertable`: someone unsettling within twelve blocks.
+fn alertable(mob: &dyn Mob, fox: &FoxEntity) -> bool {
+    let entity = mob.get_entity();
+    let world = entity.world.load();
+    let area = entity
+        .bounding_box
+        .load()
+        .expand(ALERT_RANGE, 6.0, ALERT_RANGE);
+    let predicate = TargetPredicate::create_attackable()
+        .set_base_max_distance(ALERT_RANGE)
+        .ignore_visibility();
+    let alerts = |candidate: &dyn EntityBase| {
+        is_alerting(fox, candidate) && predicate.test(&world, Some(mob), candidate)
+    };
+    world
+        .get_entities_at_box(&area)
+        .iter()
+        .any(|candidate| alerts(candidate.as_ref()))
+        || world
+            .get_players_at_box(&area)
+            .iter()
+            .any(|player| alerts(player.as_ref()))
+}
+
+/// Vanilla `FoxBehaviorGoal.hasShelter`: a roof overhead and ground the fox likes.
+fn has_shelter(mob: &dyn Mob) -> bool {
+    let entity = mob.get_entity();
+    let pos = entity.pos.load();
+    let top = BlockPos::floored(pos.x, entity.bounding_box.load().max.y, pos.z);
+    !entity.world.load().can_see_sky(&top) && mob.get_walk_target_value(&top) >= 0.0
+}
+
+const ALERT_REACH: GoalReach = GoalReach {
+    entities: ALERT_RANGE,
+    players: ALERT_RANGE,
+    speed: 0.0,
+    changes_blocks: false,
+    links: Vec::new(),
+};
+
+/// Vanilla `SeekShelterGoal`: out of the open by day or in a thunderstorm.
+pub struct SeekShelterGoal {
+    flee: FleeSunGoal,
+    interval: i32,
+}
+
+impl SeekShelterGoal {
+    #[must_use]
+    pub const fn new(speed: f64) -> Self {
+        Self {
+            flee: FleeSunGoal::new(speed),
+            interval: to_goal_ticks(100),
+        }
+    }
+}
+
+impl Goal for SeekShelterGoal {
+    fn can_start(&mut self, mob: &dyn Mob) -> bool {
+        let Some(fox) = as_fox(mob) else {
+            return false;
+        };
+        if fox.is_sleeping() || mob.get_mob_entity().get_target().is_some() {
+            return false;
+        }
+        let entity = mob.get_entity();
+        let world = entity.world.load();
+        let pos = entity.block_pos.load();
+        if super::is_thundering(&world) && world.can_see_sky(&pos) {
+            return self.flee.set_wanted_pos(mob);
+        }
+        if self.interval > 0 {
+            self.interval -= 1;
+            return false;
+        }
+        self.interval = 100;
+        world.is_bright_outside()
+            && world.can_see_sky(&pos)
+            && !world.is_village(&pos)
+            && self.flee.set_wanted_pos(mob)
+    }
+
+    fn should_continue(&mut self, mob: &dyn Mob) -> bool {
+        self.flee.should_continue(mob)
+    }
+
+    fn start(&mut self, mob: &dyn Mob) {
+        if let Some(fox) = as_fox(mob) {
+            fox.clear_states();
+        }
+        self.flee.start(mob);
+    }
+
+    fn controls(&self) -> Controls {
+        self.flee.controls()
+    }
+
+    fn tick_reach(&self, _mob: &dyn Mob, _running: bool) -> Option<GoalReach> {
+        Some(GoalReach::default())
+    }
+}
+
+/// Vanilla `WAIT_TIME_BEFORE_SLEEP`.
+const WAIT_TIME_BEFORE_SLEEP: i32 = to_goal_ticks(140);
+
+/// Vanilla `SleepGoal`: a sheltered, undisturbed fox naps through the day.
+pub struct SleepGoal {
+    countdown: i32,
+}
+
+impl SleepGoal {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            countdown: rand::random_range(0..WAIT_TIME_BEFORE_SLEEP),
+        }
+    }
+
+    fn can_sleep(&mut self, mob: &dyn Mob) -> bool {
+        if self.countdown > 0 {
+            self.countdown -= 1;
+            return false;
+        }
+        let Some(fox) = as_fox(mob) else {
+            return false;
+        };
+        let entity = mob.get_entity();
+        entity.world.load().is_bright_outside()
+            && has_shelter(mob)
+            && !alertable(mob, fox)
+            && !entity.is_in_powder_snow.load(Relaxed)
+    }
+}
+
+impl Goal for SleepGoal {
+    fn can_start(&mut self, mob: &dyn Mob) -> bool {
+        let input = mob.get_mob_entity().living_entity.movement_input.load();
+        if input.x != 0.0 || input.y != 0.0 || input.z != 0.0 {
+            return false;
+        }
+        self.can_sleep(mob) || as_fox(mob).is_some_and(FoxEntity::is_sleeping)
+    }
+
+    fn should_continue(&mut self, mob: &dyn Mob) -> bool {
+        self.can_sleep(mob)
+    }
+
+    fn start(&mut self, mob: &dyn Mob) {
+        let Some(fox) = as_fox(mob) else {
+            return;
+        };
+        fox.set_sitting(false);
+        fox.set_crouching(false);
+        fox.set_interested(false);
+        let mob_entity = mob.get_mob_entity();
+        mob_entity.living_entity.jumping.store(false, Relaxed);
+        fox.set_sleeping(true);
+        stop_navigation(mob);
+        let pos = mob.get_entity().pos.load();
+        mob_entity
+            .move_control
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_wanted_position(pos.x, pos.y, pos.z, 0.0);
+    }
+
+    fn stop(&mut self, mob: &dyn Mob) {
+        self.countdown = mob.get_random().random_range(0..WAIT_TIME_BEFORE_SLEEP);
+        if let Some(fox) = as_fox(mob) {
+            fox.clear_states();
+        }
+    }
+
+    fn controls(&self) -> Controls {
+        Controls::MOVE | Controls::LOOK | Controls::JUMP
+    }
+
+    fn tick_reach(&self, _mob: &dyn Mob, _running: bool) -> Option<GoalReach> {
+        Some(ALERT_REACH)
+    }
+}
+
+/// Vanilla `PerchAndSearchGoal`: sits down and looks around a few times.
+#[derive(Default)]
+pub struct PerchAndSearchGoal {
+    rel_x: f64,
+    rel_z: f64,
+    look_time: i32,
+    looks_remaining: i32,
+}
+
+impl PerchAndSearchGoal {
+    fn reset_look(&mut self, mob: &dyn Mob) {
+        let mut random = mob.get_random();
+        let angle = std::f64::consts::TAU * random.random::<f64>();
+        self.rel_x = angle.cos();
+        self.rel_z = angle.sin();
+        self.look_time = to_goal_ticks(80 + random.random_range(0..20));
+    }
+}
+
+impl Goal for PerchAndSearchGoal {
+    fn can_start(&mut self, mob: &dyn Mob) -> bool {
+        let Some(fox) = as_fox(mob) else {
+            return false;
+        };
+        let mob_entity = mob.get_mob_entity();
+        mob_entity.living_entity.get_last_hurt_by_mob().is_none()
+            && mob.get_random().random::<f32>() < 0.02
+            && !fox.is_sleeping()
+            && mob_entity.get_target().is_none()
+            && mob.is_navigator_idle()
+            && !alertable(mob, fox)
+            && !fox.is_pouncing()
+            && !fox.is_crouching()
+    }
+
+    fn should_continue(&mut self, _mob: &dyn Mob) -> bool {
+        self.looks_remaining > 0
+    }
+
+    fn start(&mut self, mob: &dyn Mob) {
+        self.reset_look(mob);
+        self.looks_remaining = 2 + mob.get_random().random_range(0..3);
+        if let Some(fox) = as_fox(mob) {
+            fox.set_sitting(true);
+        }
+        stop_navigation(mob);
+    }
+
+    fn stop(&mut self, mob: &dyn Mob) {
+        if let Some(fox) = as_fox(mob) {
+            fox.set_sitting(false);
+        }
+    }
+
+    fn tick(&mut self, mob: &dyn Mob) {
+        self.look_time -= 1;
+        if self.look_time <= 0 {
+            self.looks_remaining -= 1;
+            self.reset_look(mob);
+        }
+        let entity = mob.get_entity();
+        let pos = entity.pos.load();
+        mob.get_mob_entity()
+            .look_control
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .look_at_with_range(
+                pos.x + self.rel_x,
+                entity.get_eye_y(),
+                pos.z + self.rel_z,
+                mob.get_max_head_rotation(),
+                mob.get_max_look_pitch_change(),
+            );
+    }
+
+    fn controls(&self) -> Controls {
+        Controls::MOVE | Controls::LOOK
+    }
+
+    fn tick_reach(&self, _mob: &dyn Mob, _running: bool) -> Option<GoalReach> {
+        Some(ALERT_REACH)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::Entity;
+    use crate::entity::ai::test_support::world;
+    use crate::entity::passive::chicken::ChickenEntity;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const HOME: Vector3<f64> = Vector3::new(0.5, 64.0, 0.5);
+
+    #[tokio::test]
+    async fn a_napping_fox_is_roused_by_prey_wandering_close() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let fox = FoxEntity::new(Entity::new(world.clone(), HOME, &EntityType::FOX));
+        world.spawn_entity(fox.clone());
+        fox.set_sitting(true);
+        let mut goal = SleepGoal { countdown: 0 };
+
+        goal.start(&*fox);
+        let asleep = fox.is_sleeping() && !fox.is_sitting();
+        let calm = !alertable(&*fox, &fox);
+
+        let chicken = ChickenEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(3.5, 64.0, 0.5),
+            &EntityType::CHICKEN,
+        ));
+        world.spawn_entity(chicken);
+        let disturbed = alertable(&*fox, &fox) && !goal.should_continue(&*fox);
+        goal.stop(&*fox);
+        let woke = !fox.is_sleeping();
+        let waits_again = goal.countdown;
+        world.level.shutdown().await;
+
+        assert!(asleep);
+        assert!(calm, "another fox, itself included, alerts nobody");
+        assert!(disturbed, "a chicken in range keeps the fox up");
+        assert!(woke);
+        assert!((0..WAIT_TIME_BEFORE_SLEEP).contains(&waits_again));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_fox_without_liked_ground_overhead_cover_stays_awake() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let fox = FoxEntity::new(Entity::new(world.clone(), HOME, &EntityType::FOX));
+        let mut goal = SleepGoal { countdown: 1 };
+
+        let counting_down = goal.can_start(&*fox);
+        // Dark bare ground: the walk target value is below zero.
+        let unsheltered = goal.can_start(&*fox);
+        world.level.shutdown().await;
+
+        assert!(!counting_down);
+        assert_eq!(goal.countdown, 0);
+        assert!(!unsheltered);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_perching_fox_sits_for_a_few_looks() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let fox = FoxEntity::new(Entity::new(world.clone(), HOME, &EntityType::FOX));
+        let mut goal = PerchAndSearchGoal::default();
+
+        goal.start(&*fox);
+        let sitting = fox.is_sitting();
+        let looks = goal.looks_remaining;
+        let look_time = goal.look_time;
+        goal.look_time = 1;
+        goal.tick(&*fox);
+        let looks_after = goal.looks_remaining;
+        goal.looks_remaining = 0;
+        let done = !goal.should_continue(&*fox);
+        goal.stop(&*fox);
+        let stood_up = !fox.is_sitting();
+        world.level.shutdown().await;
+
+        assert!(sitting);
+        assert!((2..=4).contains(&looks));
+        assert!((40..50).contains(&look_time));
+        assert_eq!(looks_after, looks - 1);
+        assert!(done);
+        assert!(stood_up);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_some_neighbours_unsettle_a_fox() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let fox = FoxEntity::new(Entity::new(world.clone(), HOME, &EntityType::FOX));
+        let other_fox = FoxEntity::new(Entity::new(world.clone(), HOME, &EntityType::FOX));
+        let chicken = ChickenEntity::new(Entity::new(world.clone(), HOME, &EntityType::CHICKEN));
+        let cow = crate::entity::passive::cow::CowEntity::new(Entity::new(
+            world.clone(),
+            HOME,
+            &EntityType::COW,
+        ));
+
+        let by_fox = is_alerting(&fox, &*other_fox);
+        let by_chicken = is_alerting(&fox, &*chicken);
+        let by_cow = is_alerting(&fox, &*cow);
+        cow.get_entity().set_sneaking(true);
+        let by_sneaking_cow = is_alerting(&fox, &*cow);
+        world.level.shutdown().await;
+
+        assert!(!by_fox);
+        assert!(by_chicken);
+        assert!(by_cow, "anything not sneaking or asleep counts");
+        assert!(!by_sneaking_cow);
+        Ok(())
     }
 }
