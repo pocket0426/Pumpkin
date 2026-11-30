@@ -644,6 +644,70 @@ pub(super) async fn test_fox_picks_ripe_sweet_berries(
     })
 }
 
+/// A roofed glass box over the whole 5x5 floor, to keep spell casters and their arrows inside.
+async fn build_glass_box(helper: &GameTestHelper) -> GameTestResult<()> {
+    build_stone_floor(helper, 5, 5).await?;
+    for x in 0..5 {
+        for z in 0..5 {
+            let wall = x == 0 || x == 4 || z == 0 || z == 4;
+            for y in 1..=4 {
+                if wall || y == 4 {
+                    helper
+                        .set_block_default(&BlockPos::new(x, y, z), &Block::GLASS)
+                        .await?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Vanilla `Illusioner`: `RangedBowAttackGoal` with the bow it is given at spawn.
+pub(super) async fn test_illusioner_shoots_arrows_at_villager(
+    helper: GameTestHelper,
+) -> GameTestResult<()> {
+    build_glass_box(&helper).await?;
+    helper
+        .execute_command(
+            &BlockPos::new(1, 1, 1),
+            "summon minecraft:illusioner ~ ~ ~ {equipment:{mainhand:{id:\"minecraft:bow\",count:1}}}",
+        )
+        .await?;
+    helper
+        .spawn_entity("minecraft:villager", &BlockPos::new(3, 1, 3))
+        .await?;
+
+    helper.succeed_when(move |helper| async move {
+        helper.assert_entity_present("minecraft:arrow").await
+    })
+}
+
+/// Vanilla `EvokerSummonSpellGoal`: three vexes, a second after it picks a target.
+pub(super) async fn test_evoker_summons_vexes(helper: GameTestHelper) -> GameTestResult<()> {
+    build_glass_box(&helper).await?;
+    helper
+        .spawn_entity("minecraft:evoker", &BlockPos::new(2, 1, 2))
+        .await?;
+    helper
+        .spawn_entity("minecraft:villager", &BlockPos::new(3, 1, 3))
+        .await?;
+
+    helper
+        .start_sequence()
+        .then_wait_until(move |helper| async move {
+            helper.assert_entity_present("minecraft:vex").await
+        })
+        .then_execute(move |helper| async move {
+            // Vexes fly through walls; none may outlive the test.
+            helper
+                .execute_command(&BlockPos::new(2, 1, 2), "kill @e[type=minecraft:vex]")
+                .await
+                .map(|_| ())
+        })
+        .then_succeed();
+    Ok(())
+}
+
 /// Vanilla `ServerExplosion.createFire`: a ghast fireball's explosion sets fire to a third
 /// of the positions it reached that have a solid block underneath. A small blast reaches
 /// about nine floor positions, so once in forty runs nothing lights up: registered as flaky.

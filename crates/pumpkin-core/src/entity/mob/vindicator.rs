@@ -10,11 +10,11 @@ use crate::entity::ai::behavior::hunting::{self, Hunt};
 use crate::entity::ai::target_match::TargetMatch;
 use crate::entity::living::LivingEntity;
 use crate::entity::{
-    Entity,
+    Entity, EntityBase,
     ai::goal::{
-        active_target::ActiveTargetGoal, look_around::RandomLookAroundGoal,
+        Controls, Goal, active_target::ActiveTargetGoal, break_door::BreakDoorGoal,
         look_at_entity::LookAtEntityGoal, melee_attack::MeleeAttackGoal, open_door::OpenDoorGoal,
-        swim::SwimGoal, wander_around::WanderAroundGoal,
+        swim::SwimGoal, to_goal_ticks, wander_around::WanderAroundGoal,
     },
     mob::{
         Mob, MobEntity,
@@ -67,22 +67,39 @@ impl VindicatorEntity {
         {
             let goal_selector = &mob_arc.mob_entity.goals_selector;
 
-            goal_selector.add_goal(0, Box::new(SwimGoal::default()));
-            goal_selector.add_goal(1, Box::new(OpenDoorGoal::new(false)));
-            goal_selector.add_goal(1, Box::new(ObtainRaidLeaderBannerGoal));
-            fleeing::apply(goal_selector, VINDICATOR_FLEES);
-            goal_selector.add_goal(2, Box::new(HoldGroundAttackGoal::new(10.0)));
-            goal_selector.add_goal(3, Box::new(MeleeAttackGoal::new(1.0, true)));
+            // Registered in vanilla order: patrol, raider, then the vindicator's own.
             goal_selector.add_goal(4, Box::new(LongDistancePatrolGoal::new(0.7, 0.595)));
+            goal_selector.add_goal(1, Box::new(ObtainRaidLeaderBannerGoal::default()));
+            goal_selector.add_goal(3, Box::new(PathfindToRaidGoal::default()));
             goal_selector.add_goal(4, Box::new(RaiderMoveThroughVillageGoal::new(1.05)));
-            goal_selector.add_goal(4, Box::new(PathfindToRaidGoal::default()));
             goal_selector.add_goal(5, Box::new(RaiderCelebrationGoal));
-            goal_selector.add_goal(5, Box::new(WanderAroundGoal::new(1.0)));
+            goal_selector.add_goal(0, Box::new(SwimGoal::default()));
+            fleeing::apply(goal_selector, VINDICATOR_FLEES);
+            goal_selector.add_goal(2, Box::new(VindicatorBreakDoorGoal::new()));
+            goal_selector.add_goal(3, Box::new(RaiderOpenDoorGoal::new()));
+            goal_selector.add_goal(4, Box::new(HoldGroundAttackGoal::new(10.0)));
+            goal_selector.add_goal(5, Box::new(MeleeAttackGoal::new(1.0, false)));
+            goal_selector.add_goal(8, Box::new(WanderAroundGoal::new(0.6)));
             goal_selector.add_goal(
-                6,
-                LookAtEntityGoal::with_default(mob_weak, &EntityType::PLAYER, 8.0),
+                9,
+                Box::new(LookAtEntityGoal::new(
+                    mob_weak.clone(),
+                    &EntityType::PLAYER,
+                    3.0,
+                    1.0,
+                    false,
+                )),
             );
-            goal_selector.add_goal(7, Box::new(RandomLookAroundGoal::default()));
+            goal_selector.add_goal(
+                10,
+                Box::new(LookAtEntityGoal::matching(
+                    mob_weak,
+                    TargetMatch::Mob,
+                    8.0,
+                    0.02,
+                    false,
+                )),
+            );
 
             let target_selector = &mob_arc.mob_entity.target_selector;
             target_selector.add_goal(1, raider::revenge_goal());
@@ -162,6 +179,27 @@ impl Mob for VindicatorEntity {
         Some(self)
     }
 
+    /// Vanilla lets the navigation plan through doors only inside a raid's radius.
+    fn custom_server_ai_step(&self, _caller: &dyn EntityBase) {
+        let entity = self.get_entity();
+        let raided = entity
+            .world
+            .load()
+            .raids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_raid_at(&entity.block_pos.load())
+            .is_some();
+        let mut navigator = self
+            .mob_entity
+            .navigator
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if navigator.can_navigate_ground() {
+            navigator.set_can_open_doors(raided);
+        }
+    }
+
     fn mob_write_nbt(&self, nbt: &mut NbtCompound) {
         self.write_raider_nbt(nbt);
         if self.is_johnny() {
@@ -175,6 +213,112 @@ impl Mob for VindicatorEntity {
         self.loaded_name_overruled
             .store(!tagged && self.is_named_johnny(), Ordering::Relaxed);
         self.johnny.store(tagged, Ordering::Relaxed);
+    }
+}
+
+fn in_active_raid(mob: &dyn Mob) -> bool {
+    mob.as_raider().is_some_and(Raider::has_active_raid)
+}
+
+/// Vanilla `AbstractIllager.RaiderOpenDoorGoal`: doors are only opened during a raid.
+struct RaiderOpenDoorGoal {
+    inner: OpenDoorGoal,
+}
+
+impl RaiderOpenDoorGoal {
+    const fn new() -> Self {
+        Self {
+            inner: OpenDoorGoal::new(false),
+        }
+    }
+}
+
+impl Goal for RaiderOpenDoorGoal {
+    fn can_start(&mut self, mob: &dyn Mob) -> bool {
+        self.inner.can_start(mob) && in_active_raid(mob)
+    }
+
+    fn should_continue(&mut self, mob: &dyn Mob) -> bool {
+        self.inner.should_continue(mob)
+    }
+
+    fn start(&mut self, mob: &dyn Mob) {
+        self.inner.start(mob);
+    }
+
+    fn stop(&mut self, mob: &dyn Mob) {
+        self.inner.stop(mob);
+    }
+
+    fn tick(&mut self, mob: &dyn Mob) {
+        self.inner.tick(mob);
+    }
+
+    fn should_run_every_tick(&self) -> bool {
+        self.inner.should_run_every_tick()
+    }
+
+    fn controls(&self) -> Controls {
+        self.inner.controls()
+    }
+}
+
+/// Vanilla `Vindicator.VindicatorBreakDoorGoal`: on normal and hard, during a raid, and only
+/// on one check in five.
+struct VindicatorBreakDoorGoal {
+    inner: BreakDoorGoal,
+}
+
+impl VindicatorBreakDoorGoal {
+    fn new() -> Self {
+        Self {
+            inner: BreakDoorGoal::with_door_break_time(
+                6,
+                Arc::new(|difficulty| {
+                    matches!(
+                        difficulty,
+                        pumpkin_util::Difficulty::Normal | pumpkin_util::Difficulty::Hard
+                    )
+                }),
+            ),
+        }
+    }
+}
+
+impl Goal for VindicatorBreakDoorGoal {
+    fn can_start(&mut self, mob: &dyn Mob) -> bool {
+        use rand::RngExt;
+        in_active_raid(mob)
+            && mob.get_random().random_range(0..to_goal_ticks(10)) == 0
+            && self.inner.can_start(mob)
+    }
+
+    fn should_continue(&mut self, mob: &dyn Mob) -> bool {
+        in_active_raid(mob) && self.inner.should_continue(mob)
+    }
+
+    fn start(&mut self, mob: &dyn Mob) {
+        self.inner.start(mob);
+        mob.get_mob_entity()
+            .living_entity
+            .no_action_time
+            .store(0, Ordering::Relaxed);
+    }
+
+    fn stop(&mut self, mob: &dyn Mob) {
+        self.inner.stop(mob);
+    }
+
+    fn tick(&mut self, mob: &dyn Mob) {
+        self.inner.tick(mob);
+    }
+
+    fn should_run_every_tick(&self) -> bool {
+        self.inner.should_run_every_tick()
+    }
+
+    fn controls(&self) -> Controls {
+        Controls::MOVE
     }
 }
 
@@ -348,6 +492,26 @@ mod tests {
         assert!(free);
         assert!(!tied_down);
         assert!(wider_home);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn doors_are_only_its_business_during_a_raid() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let raider = vindicator(&world);
+        let mob: &dyn Mob = raider.as_ref();
+
+        let outside_a_raid = in_active_raid(mob);
+        raider.raider_data.raid_id.store(Some(1));
+        let in_a_raid = in_active_raid(mob);
+        // No door in the way: the wrapped goals still decide the rest.
+        let opens = RaiderOpenDoorGoal::new().can_start(mob);
+        let breaks = (0..40).any(|_| VindicatorBreakDoorGoal::new().can_start(mob));
+        world.level.shutdown().await;
+
+        assert!(!outside_a_raid && in_a_raid);
+        assert!(!opens && !breaks);
         Ok(())
     }
 }

@@ -94,6 +94,7 @@ pub mod silverfish;
 pub mod skeleton;
 pub mod slime;
 pub mod spawn;
+pub mod spellcaster;
 pub mod spider;
 pub mod sulfur_cube;
 pub mod sun_burn;
@@ -2171,6 +2172,9 @@ pub trait Mob: EntityBase + Send + Sync {
     }
 
     fn pick_up_item(&self, item: &crate::entity::item::ItemEntity) {
+        if raider::pick_up_raid_banner(self, item) {
+            return;
+        }
         equipment::pick_up_item_as_equipment(self, item);
     }
 
@@ -2517,6 +2521,11 @@ pub trait Mob: EntityBase + Send + Sync {
     }
 
     fn as_silverfish(&self) -> Option<&silverfish::SilverfishEntity> {
+        None
+    }
+
+    /// Vanilla `SpellcasterIllager`.
+    fn as_spellcaster(&self) -> Option<&spellcaster::SpellcasterData> {
         None
     }
 

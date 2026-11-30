@@ -268,6 +268,8 @@ const BUILTIN_TEST_IDS: &[&str] = &[
     "pumpkin:stalagmite_breaks_and_drops_without_floor",
     "pumpkin:fox_picks_ripe_sweet_berries",
     "pumpkin:ghast_fireball_explosion_leaves_fire",
+    "pumpkin:illusioner_shoots_arrows_at_villager",
+    "pumpkin:evoker_summons_vexes",
     "pumpkin:tnt_primed_by_redstone_torch",
     "pumpkin:snow_golem_horizontal_pattern_spawns",
     "pumpkin:iron_golem_pattern_clears_all_four_blocks",
@@ -1790,6 +1792,20 @@ pub fn ensure_builtin_game_tests_registered() {
             900,
             0,
             commands_and_entities_extended::test_fox_picks_ripe_sweet_berries,
+        );
+        register_function_test(
+            "pumpkin:illusioner_shoots_arrows_at_villager",
+            "pumpkin:empty_5x6x5",
+            400,
+            0,
+            commands_and_entities_extended::test_illusioner_shoots_arrows_at_villager,
+        );
+        register_function_test(
+            "pumpkin:evoker_summons_vexes",
+            "pumpkin:empty_5x6x5",
+            400,
+            0,
+            commands_and_entities_extended::test_evoker_summons_vexes,
         );
         register_flaky_function_test(
             "pumpkin:ghast_fireball_explosion_leaves_fire",

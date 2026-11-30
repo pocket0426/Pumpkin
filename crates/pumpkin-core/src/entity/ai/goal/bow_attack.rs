@@ -153,7 +153,14 @@ impl BowAttackGoal {
             divergence,
         );
 
-        world.play_sound(Sound::EntityArrowShoot, SoundCategory::Hostile, &mob_pos);
+        // `SKELETON_SHOOT` at pitch `1 / (random * 0.4 + 0.8)`.
+        world.play_sound_fine(
+            Sound::EntitySkeletonShoot,
+            SoundCategory::Hostile,
+            &mob_pos,
+            1.0,
+            1.0 / mob.get_random().random::<f32>().mul_add(0.4, 0.8),
+        );
 
         let arrow: Arc<dyn EntityBase> = Arc::new(arrow);
         let entity_id = entity.entity_id;

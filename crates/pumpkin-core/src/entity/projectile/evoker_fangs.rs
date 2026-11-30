@@ -20,8 +20,9 @@ pub struct EvokerFangsEntity {
 
 impl EvokerFangsEntity {
     #[must_use]
-    pub fn new(entity: Entity, warmup_ticks: u32, yaw: f32, owner: Option<&Entity>) -> Self {
-        entity.set_rotation(yaw, 0.0);
+    /// `angle` is in radians, as the evoker computes it.
+    pub fn new(entity: Entity, warmup_ticks: u32, angle: f32, owner: Option<&Entity>) -> Self {
+        entity.set_rotation(angle.to_degrees(), 0.0);
         Self {
             entity,
             warmup_delay_ticks: AtomicI32::new(warmup_ticks as i32),
