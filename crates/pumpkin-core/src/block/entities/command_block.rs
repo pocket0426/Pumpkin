@@ -5,10 +5,11 @@ use std::sync::{
 
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::position::BlockPos;
+use pumpkin_util::text::TextComponent;
 
 use super::BlockEntity;
 
-// todo: CustomName, LastExecution, UpdateLastExecution
+// todo: LastExecution, UpdateLastExecution
 pub struct CommandBlockEntity {
     pub position: BlockPos,
     pub powered: AtomicBool,
@@ -19,6 +20,8 @@ pub struct CommandBlockEntity {
     pub last_output: StdMutex<String>,
     pub track_output: AtomicBool,
     pub success_count: AtomicU32,
+    /// Vanilla `BaseCommandBlock.customName`: what the block is called as a command source.
+    pub custom_name: StdMutex<Option<TextComponent>>,
 }
 
 impl CommandBlockEntity {
@@ -35,6 +38,7 @@ impl CommandBlockEntity {
             last_output: StdMutex::new(String::new()),
             track_output: AtomicBool::new(track_output),
             success_count: AtomicU32::new(0),
+            custom_name: StdMutex::new(None),
         }
     }
 
@@ -62,6 +66,24 @@ impl CommandBlockEntity {
             "SuccessCount",
             self.success_count.load(Ordering::SeqCst).cast_signed(),
         );
+        if let Some(name) = self
+            .custom_name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            nbt.put_compound("CustomName", name.0.to_nbt_compound());
+        }
+    }
+
+    /// Vanilla `BaseCommandBlock.getName`: the custom name, or `@`.
+    #[must_use]
+    pub fn name(&self) -> TextComponent {
+        self.custom_name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| TextComponent::text("@"))
     }
 }
 
@@ -102,6 +124,7 @@ impl BlockEntity for CommandBlockEntity {
             track_output,
             success_count,
             dirty: AtomicBool::new(false),
+            custom_name: StdMutex::new(nbt.get("CustomName").map(TextComponent::from_nbt)),
         }
     }
 
@@ -228,5 +251,25 @@ mod tests {
         assert_eq!(nbt.get_bool("powered"), Some(false));
         assert_eq!(nbt.get_int("SuccessCount"), Some(1));
         assert_eq!(nbt.get_bool("isMovable"), Some(false));
+    }
+
+    #[test]
+    fn a_command_block_keeps_its_custom_name_and_falls_back_to_at() {
+        let pos = BlockPos::new(0, 64, 0);
+        let mut named = NbtCompound::new();
+        named.put_string("CustomName", "Cmd".to_string());
+
+        let plain = CommandBlockEntity::from_nbt(&NbtCompound::new(), pos);
+        let loaded = CommandBlockEntity::from_nbt(&named, pos);
+        let mut saved = NbtCompound::new();
+        loaded.write_nbt(&mut saved);
+        let reloaded = CommandBlockEntity::from_nbt(&saved, pos);
+        let mut plain_saved = NbtCompound::new();
+        plain.write_nbt(&mut plain_saved);
+
+        assert_eq!(plain.name().get_text(), "@");
+        assert_eq!(loaded.name().get_text(), "Cmd");
+        assert_eq!(reloaded.name().get_text(), "Cmd");
+        assert!(plain_saved.get("CustomName").is_none());
     }
 }
