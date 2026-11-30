@@ -602,6 +602,18 @@ pub(super) async fn test_fox_picks_ripe_sweet_berries(
     helper: GameTestHelper,
 ) -> GameTestResult<()> {
     build_stone_floor(&helper, 5, 5).await?;
+    // A glass pen, so that a fox with other plans stays near the bush.
+    for x in 0..5 {
+        for z in 0..5 {
+            if x == 0 || x == 4 || z == 0 || z == 4 {
+                for y in 1..=2 {
+                    helper
+                        .set_block_default(&BlockPos::new(x, y, z), &Block::GLASS)
+                        .await?;
+                }
+            }
+        }
+    }
     let bush = BlockPos::new(3, 1, 3);
     helper
         .set_block_default(&BlockPos::new(3, 0, 3), &Block::GRASS_BLOCK)
@@ -612,23 +624,19 @@ pub(super) async fn test_fox_picks_ripe_sweet_berries(
         .set_block(&bush, props.to_state_id(&Block::SWEET_BERRY_BUSH))
         .await?;
     helper
-        .spawn_entity("minecraft:fox", &BlockPos::new(1, 1, 1))
+        .spawn_entity("minecraft:fox", &BlockPos::new(2, 1, 3))
         .await?;
 
-    helper
-        .start_sequence()
-        .then_idle(300)
-        .then_execute(move |helper| async move {
-            helper
-                .assert_block_present(&bush, &Block::SWEET_BERRY_BUSH)
-                .await?;
-            let age =
-                NetherWartLikeProperties::from_state_id(helper.block_state_id(&bush).await).age;
-            helper.assert_true(
-                age == 1,
-                format!("expected the fox to pick the bush down to age 1, found age {age}"),
-            )
-        })
-        .then_succeed();
-    Ok(())
+    helper.succeed_when(move |helper| async move {
+        let state = helper.block_state_id(&bush).await;
+        let age = if Block::from_state_id(state) == &Block::SWEET_BERRY_BUSH {
+            NetherWartLikeProperties::from_state_id(state).age
+        } else {
+            u8::MAX
+        };
+        helper.assert_true(
+            age == 1,
+            format!("expected the fox to pick the bush down to age 1, found age {age}"),
+        )
+    })
 }

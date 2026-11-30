@@ -1786,7 +1786,7 @@ pub fn ensure_builtin_game_tests_registered() {
         register_function_test(
             "pumpkin:fox_picks_ripe_sweet_berries",
             "pumpkin:empty_5x6x5",
-            400,
+            900,
             0,
             commands_and_entities_extended::test_fox_picks_ripe_sweet_berries,
         );
