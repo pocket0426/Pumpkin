@@ -3,11 +3,14 @@ use super::{Controls, Goal};
 use crate::entity::EntityBase;
 use crate::entity::ai::goal::revenge::MobFilter;
 use crate::entity::ai::pathfinder::NavigatorGoal;
+use crate::entity::ai::pathfinder::path::Path;
 use crate::entity::mob::Mob;
 use crate::entity::predicate::EntityPredicate;
 use crate::plugin::api::events::entity::entity_target::TargetReason;
 use pumpkin_util::math::vector3::Vector3;
 use rand::RngExt;
+#[cfg(test)]
+use std::sync::Arc;
 
 const MAX_ATTACK_TIME: i64 = 20;
 
@@ -15,7 +18,8 @@ pub struct MeleeAttackGoal {
     goal_control: Controls,
     speed: f64,
     pause_when_mob_idle: bool,
-    //path: Path, TODO: add path when Navigation is implemented
+    /// The path `can_start` found, handed to the navigation when the goal starts.
+    path: Option<Path>,
     #[expect(dead_code)]
     target_location: Vector3<f64>,
     update_countdown_ticks: i32,
@@ -35,6 +39,7 @@ impl MeleeAttackGoal {
             goal_control: Controls::MOVE | Controls::LOOK,
             speed,
             pause_when_mob_idle,
+            path: None,
             target_location: Vector3::new(0.0, 0.0, 0.0),
             update_countdown_ticks: 0,
             cooldown: 0,
@@ -86,8 +91,14 @@ impl Goal for MeleeAttackGoal {
         if !target.get_entity().is_alive() {
             return false;
         }
-        // TODO: add path when is implemented Navigation
-        true //TODO: modify that because if a path to the target not exists then call mob.is_in_attack_range(target)
+        // Vanilla: a path to the target, or failing that a target already within reach.
+        let steered = mob.get_mob_entity().steered();
+        self.path = steered.navigator().create_path(
+            &steered.mob_entity().living_entity,
+            target.get_entity().pos.load(),
+            0,
+        );
+        self.path.is_some() || mob.is_in_attack_range(target.as_ref())
     }
 
     fn should_continue(&mut self, mob: &dyn Mob) -> bool {
@@ -125,14 +136,12 @@ impl Goal for MeleeAttackGoal {
         let target = mob.get_mob_entity().get_target().clone();
         if let Some(target) = target {
             let steered = mob.get_mob_entity().steered();
-            let mut navigator = steered.navigator();
-            let target_pos = target.get_entity().pos.load();
-            navigator.set_progress(NavigatorGoal {
-                current_progress: mob.get_entity().pos.load(),
-                destination: target_pos,
-                speed: self.speed,
-            });
-            self.last_target_position = Some(target_pos);
+            steered.navigator().move_to_path(
+                self.path.take(),
+                self.speed,
+                &steered.mob_entity().living_entity,
+            );
+            self.last_target_position = Some(target.get_entity().pos.load());
         }
         self.update_countdown_ticks = 0;
         self.cooldown = 0;
@@ -185,8 +194,7 @@ impl Goal for MeleeAttackGoal {
             let mob_pos = mob.get_entity().pos.load();
             let dist_sq = mob_pos.squared_distance_to_vec(&current_target_pos);
             let steered = mob.get_mob_entity().steered();
-            let mut navigator = steered.navigator();
-            navigator.set_progress(NavigatorGoal {
+            steered.navigator().set_progress(NavigatorGoal {
                 current_progress: mob_pos,
                 destination: current_target_pos,
                 speed: self.speed,
@@ -198,7 +206,8 @@ impl Goal for MeleeAttackGoal {
             } else if dist_sq > 256.0 {
                 self.update_countdown_ticks += 5;
             }
-            // TODO: add 15 more ticks when the path request fails.
+            // TODO: vanilla waits 15 more ticks when this path request fails. The request is
+            // deferred to the navigation tick here, so its outcome is not known yet.
             self.update_countdown_ticks = self.get_tick_count(self.update_countdown_ticks);
         }
 
@@ -228,5 +237,46 @@ impl Goal for MeleeAttackGoal {
 
     fn controls(&self) -> Controls {
         self.goal_control
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pumpkin_data::entity::EntityType;
+
+    use super::*;
+    use crate::entity::Entity;
+    use crate::entity::ai::test_support::world;
+    use crate::entity::mob::zombie::ZombieEntityBase;
+    use crate::entity::passive::chicken::ChickenEntity;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test]
+    async fn without_a_path_only_a_target_within_reach_starts_the_attack() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let at = |x: f64| Vector3::new(x, 64.0, 0.5);
+        // Nothing to stand on in the fixture world, so no path can be found.
+        let zombie =
+            ZombieEntityBase::new(Entity::new(world.clone(), at(0.5), &EntityType::ZOMBIE));
+        let far = ChickenEntity::new(Entity::new(world.clone(), at(12.5), &EntityType::CHICKEN));
+        let near = ChickenEntity::new(Entity::new(world.clone(), at(1.0), &EntityType::CHICKEN));
+        world.spawn_entity(far.clone());
+        world.spawn_entity(near.clone());
+        let mut goal = MeleeAttackGoal::new(1.0, false);
+        let mut can_start_against = |target: Arc<dyn EntityBase>| {
+            zombie.mob_entity.set_target(Some(target));
+            goal.last_update_time = -MAX_ATTACK_TIME;
+            goal.can_start(&*zombie)
+        };
+
+        let unreachable = can_start_against(far);
+        let within_reach = can_start_against(near);
+        world.level.shutdown().await;
+
+        assert!(!unreachable);
+        assert!(within_reach);
+        Ok(())
     }
 }
