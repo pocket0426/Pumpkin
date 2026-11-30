@@ -725,9 +725,7 @@ impl Level {
             lock.send_change();
         };
 
-        let chunk = recv
-            .await
-            .unwrap_or_else(|_| ChunkData::empty_sync(pos.x, pos.y));
+        let chunk = await_published_chunk(&self.loaded_chunks, pos, recv).await;
 
         {
             let mut lock = self
@@ -1077,11 +1075,62 @@ impl Level {
     }
 }
 
+/// How often a waiting fetch looks at the published chunks again.
+const PUBLISHED_CHUNK_RECHECK: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Waits until `pos` is published.
+///
+/// The listener only hears about a chunk at the moment it is published. One that the
+/// scheduler published between the caller's lookup and the listener's registration is never
+/// announced again, so the map is checked first and then again while waiting.
+async fn await_published_chunk(
+    loaded_chunks: &DashMap<Vector2<i32>, SyncChunk, FxBuildHasher>,
+    pos: Vector2<i32>,
+    mut recv: tokio::sync::oneshot::Receiver<SyncChunk>,
+) -> SyncChunk {
+    loop {
+        if let Some(chunk) = loaded_chunks.get(&pos) {
+            return chunk.value().clone();
+        }
+        if let Ok(result) = timeout(PUBLISHED_CHUNK_RECHECK, &mut recv).await {
+            return result.unwrap_or_else(|_| ChunkData::empty_sync(pos.x, pos.y));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use pumpkin_config::world::LevelConfig;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn a_chunk_published_before_the_listener_registered_is_still_found() {
+        let pos = Vector2::new(3, -2);
+        let loaded_chunks = DashMap::with_hasher(FxBuildHasher);
+        // Kept alive and never used: this publication was missed.
+        let (_missed, recv) = tokio::sync::oneshot::channel();
+        loaded_chunks.insert(pos, ChunkData::empty_sync(pos.x, pos.y));
+
+        let found = timeout(
+            std::time::Duration::from_secs(5),
+            await_published_chunk(&loaded_chunks, pos, recv),
+        )
+        .await
+        .expect("the fetch must not wait for an announcement that already happened");
+        assert_eq!((found.x, found.z), (pos.x, pos.y));
+    }
+
+    #[tokio::test]
+    async fn a_chunk_published_while_waiting_arrives_through_the_listener() {
+        let pos = Vector2::new(0, 0);
+        let loaded_chunks = DashMap::with_hasher(FxBuildHasher);
+        let (announce, recv) = tokio::sync::oneshot::channel();
+        announce.send(ChunkData::empty_sync(pos.x, pos.y)).ok();
+
+        let found = await_published_chunk(&loaded_chunks, pos, recv).await;
+        assert_eq!((found.x, found.z), (pos.x, pos.y));
+    }
 
     #[tokio::test]
     async fn dimension_paths_26_2() {
