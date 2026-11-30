@@ -8315,6 +8315,7 @@ impl EntityBase for Player {
         }
         let name = self.get_name();
         let name_clone = name.clone();
+        let name = crate::world::scoreboard::format_name_for_team(self.get_team().as_ref(), name);
         let mut name = name.click_event(ClickEvent::SuggestCommand {
             command: format!("/tell {} ", self.gameprofile.name.clone()).into(),
         });

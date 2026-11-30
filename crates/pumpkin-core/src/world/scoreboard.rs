@@ -826,6 +826,24 @@ pub struct Team {
     pub players: Vec<String>,
 }
 
+/// Vanilla `PlayerTeam.formatNameForTeam`: prefix, name and suffix in the team color.
+#[must_use]
+pub fn format_name_for_team(team: Option<&Team>, name: TextComponent) -> TextComponent {
+    let Some(team) = team else {
+        return name;
+    };
+    let formatted = TextComponent::empty()
+        .add_child(team.player_prefix.clone())
+        .add_child(name)
+        .add_child(team.player_suffix.clone());
+    // Vanilla leaves the style alone for `RESET`, which the team command stores as white.
+    if team.color == NamedColor::White {
+        formatted
+    } else {
+        formatted.color_named(team.color)
+    }
+}
+
 impl Team {
     pub(crate) const ALLOW_FRIENDLY_FIRE: i8 = 0x01;
     pub(crate) const SEE_FRIENDLY_INVISIBLES: i8 = 0x02;
@@ -1280,5 +1298,48 @@ impl BedrockScoreboardBuilder {
     #[must_use]
     pub fn build(self) -> BedrockScoreboard {
         self.scoreboard
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn team(color: NamedColor) -> Team {
+        Team {
+            name: "a".to_string(),
+            display_name: TextComponent::text("A"),
+            options: 0,
+            nametag_visibility: NameTagVisibility::Always,
+            collision_rule: CollisionRule::Always,
+            color,
+            player_prefix: TextComponent::text("[A] "),
+            player_suffix: TextComponent::text("!"),
+            players: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_team_wraps_the_name_in_prefix_suffix_and_color() {
+        let name = || TextComponent::text("Bob");
+        let wrapped = || {
+            TextComponent::empty()
+                .add_child(TextComponent::text("[A] "))
+                .add_child(name())
+                .add_child(TextComponent::text("!"))
+        };
+
+        let teamless = format_name_for_team(None, name());
+        let red = format_name_for_team(Some(&team(NamedColor::Red)), name());
+        let uncolored = format_name_for_team(Some(&team(NamedColor::White)), name());
+
+        assert_eq!(teamless, name());
+        assert_eq!(red.clone().get_text(), "[A] Bob!");
+        assert_eq!(red, wrapped().color_named(NamedColor::Red));
+        assert_eq!(
+            uncolored,
+            wrapped(),
+            "the reset color leaves the style alone"
+        );
     }
 }

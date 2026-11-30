@@ -1294,9 +1294,8 @@ pub trait EntityBase: Send + Sync + std::any::Any {
     }
 
     fn get_display_name(&self) -> TextComponent {
-        // TODO: team color
         let entity = self.get_entity();
-        let mut name =
+        let plain_name =
             entity
                 .custom_name
                 .load()
@@ -1307,7 +1306,9 @@ pub trait EntityBase: Send + Sync + std::any::Any {
                     format!("entity.minecraft.{}", entity.entity_type.resource_name),
                     [],
                 ));
-        let name_clone = name.clone();
+        let name_clone = plain_name.clone();
+        let mut name =
+            crate::world::scoreboard::format_name_for_team(self.get_team().as_ref(), plain_name);
         name = name.hover_event(HoverEvent::show_entity(
             entity.entity_uuid.to_string(),
             entity.entity_type.resource_name.into(),
@@ -4891,12 +4892,10 @@ impl Entity {
         }
         // Update cache so we don't send rubberbanding deltas
         self.last_sent_pos.store(position);
-        // TODO: use `pumpkin_util::math::pack_degrees`.
         if let Some(yaw) = yaw {
-            self.last_sent_yaw
-                .store((yaw * 256.0 / 360.0).rem_euclid(256.0) as u8, Relaxed);
-            self.last_sent_head_yaw
-                .store((yaw * 256.0 / 360.0).rem_euclid(256.0) as u8, Relaxed);
+            let packed = pumpkin_util::math::pack_degrees(yaw);
+            self.last_sent_yaw.store(packed, Relaxed);
+            self.last_sent_head_yaw.store(packed, Relaxed);
         }
         if let Some(pitch) = pitch {
             self.last_sent_pitch
@@ -5736,7 +5735,7 @@ impl Entity {
         );
         passenger_entity.send_bedrock_actor_data(&rider_meta);
 
-        passengers.push(passenger);
+        passengers.push(passenger.clone());
         let link_type = if passengers.len() == 1 { 1 } else { 2 };
 
         let passenger_ids: Vec<VarInt> = passengers
@@ -5762,6 +5761,14 @@ impl Entity {
             chunk_pos,
             &CSetPassengers::new(VarInt(self.entity_id), &passenger_ids),
             &be_link,
+        );
+        // Vanilla `addPassenger`: mounting is heard, with the rider as its source.
+        world.emit_game_event_with_context(
+            GameEvent::EntityMount.name(),
+            self.pos.load(),
+            &crate::world::game_event::GameEventContext {
+                source_entity: Some(passenger.as_ref()),
+            },
         );
     }
 
@@ -5939,9 +5946,13 @@ impl Entity {
 
             // Vanilla: ridingCooldown = 60 (prevents immediate re-mount)
             passenger_entity.riding_cooldown.store(60, Relaxed);
-            self.world
-                .load()
-                .emit_game_event(GameEvent::EntityDismount.name(), self.pos.load());
+            self.world.load().emit_game_event_with_context(
+                GameEvent::EntityDismount.name(),
+                self.pos.load(),
+                &crate::world::game_event::GameEventContext {
+                    source_entity: Some(passenger.as_ref()),
+                },
+            );
 
             passenger_entity
                 .bedrock_flags
@@ -6437,9 +6448,8 @@ impl Entity {
             let pitch = rotation[1].extract_float().unwrap_or(0.0);
             if yaw.is_finite() && pitch.is_finite() {
                 self.set_rotation(yaw, pitch);
-                // TODO: use `pumpkin_util::math::pack_degrees`.
-                let yaw_byte = (yaw * 256.0 / 360.0).rem_euclid(256.0) as u8;
-                let pitch_byte = (pitch * 256.0 / 360.0).rem_euclid(256.0) as u8;
+                let yaw_byte = pumpkin_util::math::pack_degrees(yaw);
+                let pitch_byte = pumpkin_util::math::pack_degrees(pitch);
                 self.last_sent_yaw.store(yaw_byte, Relaxed);
                 self.last_sent_pitch.store(pitch_byte, Relaxed);
                 self.head_yaw.store(yaw);

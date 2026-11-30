@@ -193,9 +193,14 @@ impl ItemEntity {
             .item_stack
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // TODO: vanilla reports an empty stack as moved (`addItem` returns EMPTY) and discards the entity.
-        if stack.is_empty() || self.entity.removed.load(Ordering::SeqCst) {
+        if self.entity.removed.load(Ordering::SeqCst) {
             return false;
+        }
+        // Vanilla `addItem` hands an empty stack straight back, which counts as moved.
+        if stack.is_empty() {
+            drop(stack);
+            self.entity.remove();
+            return true;
         }
         let rest = insert(stack.clone()).item_count;
         let changed = rest != stack.item_count;
@@ -1083,5 +1088,39 @@ mod tests {
         let star = ItemStack::new(1, &Item::NETHER_STAR);
         assert!(!star.can_be_hurt_by(DamageType::EXPLOSION));
         assert!(star.can_be_hurt_by(DamageType::LAVA));
+    }
+
+    #[tokio::test]
+    async fn an_empty_item_entity_counts_as_moved_and_is_discarded()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::entity::Entity;
+        use pumpkin_data::entity::EntityType;
+        use pumpkin_util::math::vector3::Vector3;
+
+        let folder = tempfile::tempdir()?;
+        let world = crate::entity::ai::test_support::world(&folder);
+        let item = ItemEntity::new(
+            Entity::new(
+                world.clone(),
+                Vector3::new(0.5, 64.0, 0.5),
+                &EntityType::ITEM,
+            ),
+            ItemStack::EMPTY.clone(),
+        );
+
+        let mut asked = false;
+        let moved = item.insert_into(|stack| {
+            asked = true;
+            stack
+        });
+        let removed = item.get_entity().is_removed();
+        let moved_again = item.insert_into(|stack| stack);
+        world.level.shutdown().await;
+
+        assert!(moved);
+        assert!(!asked, "there is nothing to offer the container");
+        assert!(removed);
+        assert!(!moved_again, "a removed entity moves nothing");
+        Ok(())
     }
 }

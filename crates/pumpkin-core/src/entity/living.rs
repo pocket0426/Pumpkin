@@ -2222,9 +2222,8 @@ impl LivingEntity {
         } else {
             velo.y -= self.get_effective_gravity(caller);
 
-            // TODO: If world is not loaded: replace effective gravity with:
-
-            // if below world's bottom y then -0.1, else 0.0
+            // Vanilla replaces gravity with a slow sink in unloaded chunks on the client only:
+            // a server always applies it.
         }
 
         if !self.discard_friction.load(Relaxed) {
