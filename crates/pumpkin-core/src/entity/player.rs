@@ -652,6 +652,8 @@ pub struct Player {
     /// The held item's Efficiency level last synced to the client via the `mining_efficiency`
     /// attribute. -1 means never synced
     pub synced_mining_efficiency_level: AtomicI32,
+    /// The Aqua Affinity level the `submerged_mining_speed` modifier was last built from.
+    pub synced_aqua_affinity_level: AtomicI32,
     /// Indicates if the player is currently mining a block.
     pub mining: AtomicBool,
     pub start_mining_time: AtomicI32,
@@ -974,11 +976,11 @@ impl Player {
             client,
             awaiting_teleport: Mutex::new(None),
             breath_manager: BreathManager::default(),
-            // TODO: Load this from previous instance
             hunger_manager: HungerManager::default(),
             current_block_destroy_stage: AtomicI32::new(-1),
             current_block_breaking_speed: AtomicU32::new(0),
             synced_mining_efficiency_level: AtomicI32::new(-1),
+            synced_aqua_affinity_level: AtomicI32::new(-1),
             enchantment_seed: AtomicI32::new(rand::random()),
             fall_fly_ticks: AtomicI32::new(0),
             open_container: AtomicCell::new(None),
@@ -1003,7 +1005,6 @@ impl Player {
             previous_gamemode: AtomicCell::new(None),
             camera_target_id: AtomicCell::new(None),
             is_movement_locked: AtomicBool::new(false),
-            // TODO: Send the CPlayerSpawnPosition packet when the client connects with proper values
             respawn_point: std::sync::Mutex::new(None),
             last_death_location: std::sync::Mutex::new(None),
             sleeping_since: AtomicCell::new(None),
@@ -1689,7 +1690,7 @@ impl Player {
         }
 
         // Only reduce attack damage if in cooldown
-        // TODO: Enchantments are reduced in the same way, just without the square.
+        // Enchantment damage is scaled by the plain progress below, without the square.
         if attack_cooldown_progress < 1.0 {
             damage_multiplier = attack_cooldown_progress.powi(2).mul_add(0.8, 0.2);
         }
@@ -2565,7 +2566,11 @@ impl Player {
     }
 
     pub fn sleep(&self, bed_head_pos: BlockPos) {
-        // TODO: Stop riding
+        // Vanilla `startSleeping`: a rider gets off first.
+        let entity = self.get_entity();
+        if let Some(vehicle) = entity.get_vehicle() {
+            vehicle.get_entity().remove_passenger(entity.entity_id);
+        }
 
         self.get_entity().set_pose(EntityPose::Sleeping);
         // Vanilla `setPosToBed`; `to_f64` already centers X and Z.
@@ -3828,7 +3833,7 @@ impl Player {
     }
 
     pub fn progress_motion(&self, delta_pos: Vector3<f64>) {
-        // TODO: gliding...
+        // Vanilla `checkMovementStatistics`: flying and gliding cost no exhaustion.
         let entity = &self.living_entity.entity;
         let (rate, distance) = if self.is_swimming() || entity.is_submerged_in_water() {
             (0.01, delta_pos.length())
@@ -4974,6 +4979,11 @@ impl Player {
                 self.send_health();
 
                 new_world.send_world_info(&player);
+                // Vanilla `ServerPlayer.teleport` across dimensions: the respawn packet wiped
+                // the client's difficulty, experience bar and effect icons.
+                self.send_difficulty_update();
+                self.last_sent_xp.store(-1, Ordering::Relaxed);
+                self.send_active_effects();
                 new_world.send_center_chunk(&player).await;
 
                 player.request_teleport(position, yaw, pitch);
@@ -6086,8 +6096,47 @@ impl Player {
         );
     }
 
+    /// The id of the `submerged_mining_speed` modifier Aqua Affinity gives.
+    const AQUA_AFFINITY_ATTRIBUTE_MODIFIER_ID: &'static str = "minecraft:enchantment.aqua_affinity";
+
+    /// Vanilla `aqua_affinity`: a helmet with it multiplies the underwater mining speed by
+    /// `1 + 4 * level`, which lifts the 0.2 base back to normal speed.
+    fn sync_aqua_affinity(&self) {
+        let level = self
+            .living_entity
+            .entity_equipment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&EquipmentSlot::HEAD)
+            .get_enchantment_level(&Enchantment::AQUA_AFFINITY);
+        if self
+            .synced_aqua_affinity_level
+            .swap(level, Ordering::Relaxed)
+            == level
+        {
+            return;
+        }
+        self.living_entity
+            .update_attribute(&Attributes::SUBMERGED_MINING_SPEED, |inst| {
+                if level > 0 {
+                    inst.add_or_replace_modifier(Modifier {
+                        id: Self::AQUA_AFFINITY_ATTRIBUTE_MODIFIER_ID.to_string(),
+                        amount: f64::from(4 * level),
+                        operation: ModifierOperation::MultiplyTotal,
+                    });
+                } else {
+                    inst.remove_modifier(Self::AQUA_AFFINITY_ATTRIBUTE_MODIFIER_ID);
+                }
+            });
+        crate::entity::attributes::send_attribute_updates_for_living(
+            &self.living_entity,
+            vec![Attributes::SUBMERGED_MINING_SPEED],
+        );
+    }
+
     pub fn get_mining_speed(&self, block: &'static Block) -> f32 {
         self.sync_mining_efficiency();
+        self.sync_aqua_affinity();
         let held_item = self.inventory.held_item();
         let mut speed = held_item.get_speed(block);
         // Effi only gets applied if tool's break speed for block is alreadyabove 1 (meaning it's
@@ -6103,17 +6152,18 @@ impl Player {
         {
             speed *= ((self.get_haste_amplifier() + 1) as f32).mul_add(0.2, 1.0);
         }
-        // Fatigue
         if let Some(fatigue) = self.living_entity.get_effect(&StatusEffect::MINING_FATIGUE) {
-            let fatigue_speed = match fatigue.amplifier {
-                0 => 0.3,
-                1 => 0.09,
-                2 => 0.0027,
-                _ => 8.1E-4,
-            };
-            speed *= fatigue_speed;
+            speed *= mining_fatigue_factor(fatigue.amplifier);
         }
-        // TODO: Handle when in water
+        speed *= self
+            .living_entity
+            .get_attribute_value(&Attributes::BLOCK_BREAK_SPEED) as f32;
+        if self.living_entity.entity.is_submerged_in_water() {
+            speed *= self
+                .living_entity
+                .get_attribute_value(&Attributes::SUBMERGED_MINING_SPEED)
+                as f32;
+        }
         if !self.living_entity.entity.on_ground.load(Ordering::Relaxed) {
             speed /= 5.0;
         }
@@ -6177,7 +6227,7 @@ impl Player {
             (yaw_cos * pitch_cos).mul_add(0.3, horizontal_offset.sin() * l),
         );
 
-        // TODO: Merge stacks together
+        // Like vanilla, the drop merges with its neighbours on its own ticks.
         let item_entity = Arc::new(ItemEntity::new_with_velocity(
             entity, item_stack, velocity, 40,
         ));
@@ -6647,9 +6697,8 @@ impl Player {
             ),
         );
 
+        // The living entity broadcasts the removal and the metadata that follows from it.
         self.living_entity.remove_effect(effect_type)
-
-        // TODO broadcast metadata
     }
 
     pub fn remove_all_effects(&self) -> bool {
@@ -8300,7 +8349,7 @@ impl EntityBase for Player {
     }
 
     fn get_name(&self) -> TextComponent {
-        //TODO: team color
+        // Plain like vanilla `getName`: the team styling belongs to the display name.
         TextComponent::text(self.gameprofile.name.clone())
     }
 
@@ -9667,11 +9716,16 @@ impl InventoryPlayer for Player {
     }
 }
 
+/// Vanilla `Player.getDestroySpeed`: each Mining Fatigue level leaves 0.3 of the speed.
+fn mining_fatigue_factor(amplifier: u8) -> f32 {
+    0.3f64.powi(i32::from(amplifier) + 1) as f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        bedrock_container_slot, bedrock_container_type, read_last_death_location,
-        read_root_vehicle, write_last_death_location, write_root_vehicle,
+        bedrock_container_slot, bedrock_container_type, mining_fatigue_factor,
+        read_last_death_location, read_root_vehicle, write_last_death_location, write_root_vehicle,
     };
     use crate::{
         plugin::{BoxFuture, EventHandler, player::player_transfer::PlayerTransferEvent},
@@ -9684,6 +9738,16 @@ mod tests {
     use pumpkin_protocol::bedrock::network_item::ContainerName;
     use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
     use uuid::Uuid;
+
+    #[test]
+    fn each_mining_fatigue_level_leaves_three_tenths_of_the_speed() {
+        let close =
+            |amplifier, expected: f32| (mining_fatigue_factor(amplifier) - expected).abs() < 1e-7;
+        assert!(close(0, 0.3));
+        assert!(close(1, 0.09));
+        assert!(close(2, 0.027));
+        assert!(close(3, 0.0081));
+    }
 
     #[test]
     fn bedrock_container_types_and_slots_map_consistently() {

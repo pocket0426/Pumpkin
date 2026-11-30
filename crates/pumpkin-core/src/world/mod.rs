@@ -4696,8 +4696,6 @@ impl World {
 
         player.hunger_manager.restart();
 
-        // TODO: difficulty, exp bar, status effect
-
         // Registered after positioning; a same-dimension respawn keeps its client entities.
         if target_world.uuid == self.uuid {
             // Clients never remove a dead entity themselves, so viewers would keep the corpse.
@@ -4713,6 +4711,11 @@ impl World {
 
         // Load chunks and send world info FIRST (before teleport packet)
         target_world.send_world_info(player);
+        // Vanilla `PlayerList.respawn` and `teleport`: the respawn packet wiped the client's
+        // difficulty, experience bar and effect icons, so each is sent again.
+        player.send_difficulty_update();
+        player.last_sent_xp.store(-1, Ordering::Relaxed);
+        player.send_active_effects();
         target_world.send_center_chunk(player).await;
 
         // Send teleport packet after at least the center chunk was delivered
