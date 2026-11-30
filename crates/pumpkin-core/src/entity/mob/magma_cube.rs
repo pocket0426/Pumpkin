@@ -1,7 +1,6 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
-use pumpkin_data::{attributes::Attributes, sound::Sound};
+use pumpkin_data::sound::Sound;
 
 use crate::entity::{
     Entity, EntityBase,
@@ -15,48 +14,19 @@ pub struct MagmaCubeEntity {
 
 impl MagmaCubeEntity {
     pub fn new(entity: Entity) -> Arc<Self> {
-        let slime = SlimeEntity::new(entity);
-        let size = slime.get_size();
-        {
-            let mut attributes = slime
-                .get_mob_entity()
-                .living_entity
-                .attributes
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(speed) = attributes.get_mut(&Attributes::MOVEMENT_SPEED.id) {
-                speed.base_value = 0.2;
-                speed.dirty.store(true, Ordering::Relaxed);
-            }
-            if let Some(damage) = attributes.get_mut(&Attributes::ATTACK_DAMAGE.id) {
-                damage.base_value = (size + 2) as f64;
-                damage.dirty.store(true, Ordering::Relaxed);
-            }
-            if let Some(armor) = attributes.get_mut(&Attributes::ARMOR.id) {
-                armor.base_value = (size * 3) as f64;
-                armor.dirty.store(true, Ordering::Relaxed);
-            }
-        }
-        Arc::new(Self { slime })
+        // The slime inside knows it is a magma cube from its entity type.
+        Arc::new(Self {
+            slime: SlimeEntity::new(entity),
+        })
     }
 }
 
 impl CustomSound for MagmaCubeEntity {
     fn death_sound(&self) -> Option<Sound> {
-        let size = self.slime.get_size();
-        Some(if size == 1 {
-            Sound::EntityMagmaCubeDeathSmall
-        } else {
-            Sound::EntityMagmaCubeDeath
-        })
+        self.slime.death_sound()
     }
     fn hurt_sound(&self) -> Option<Sound> {
-        let size = self.slime.get_size();
-        Some(if size == 1 {
-            Sound::EntityMagmaCubeHurtSmall
-        } else {
-            Sound::EntityMagmaCubeHurt
-        })
+        self.slime.hurt_sound()
     }
 }
 
@@ -94,6 +64,26 @@ impl Mob for MagmaCubeEntity {
     }
 
     fn mob_player_collision(&self, player: &Arc<crate::entity::player::Player>) {
-        self.slime.deal_damage(player);
+        self.slime.mob_player_collision(player);
+    }
+
+    fn as_custom_sound(&self) -> Option<&dyn CustomSound> {
+        Some(self)
+    }
+
+    fn mob_write_nbt(&self, nbt: &mut pumpkin_nbt::compound::NbtCompound) {
+        self.slime.mob_write_nbt(nbt);
+    }
+
+    fn mob_read_nbt(&self, nbt: &pumpkin_nbt::compound::NbtCompound) {
+        self.slime.mob_read_nbt(nbt);
+    }
+
+    fn on_jump_from_ground(&self) {
+        self.slime.on_jump_from_ground();
+    }
+
+    fn jump_in_liquid(&self, in_lava: bool) -> bool {
+        self.slime.jump_in_liquid(in_lava)
     }
 }

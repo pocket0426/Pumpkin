@@ -279,8 +279,8 @@ impl Goal for CubeMobRandomDirectionGoal {
         };
         self.next_randomize_time -= 1;
         if self.next_randomize_time <= 0 {
-            self.next_randomize_time = rand::random_range(40..100);
-            self.chosen_degrees = rand::random_range(0.0..360.0);
+            self.next_randomize_time = self.get_tick_count(rand::random_range(40..100));
+            self.chosen_degrees = rand::random_range(0..360) as f32;
         }
         let data = cube.cube_data();
         data.target_yaw.store(self.chosen_degrees);

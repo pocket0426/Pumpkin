@@ -2006,13 +2006,14 @@ impl LivingEntity {
             if (in_water || in_lava) && (!on_ground || fluid_height > swim_height) {
                 // Swim upward
 
-                let mut velo = self.entity.velocity.load();
+                let mob = caller.get_mob();
+                if !mob.is_some_and(|mob| mob.jump_in_liquid(in_lava)) {
+                    let mut velo = self.entity.velocity.load();
 
-                velo.y += caller
-                    .get_mob()
-                    .map_or(0.04, crate::entity::mob::Mob::fluid_jump_velocity);
+                    velo.y += mob.map_or(0.04, crate::entity::mob::Mob::fluid_jump_velocity);
 
-                self.entity.velocity.store(velo);
+                    self.entity.velocity.store(velo);
+                }
             } else if (on_ground || in_water && fluid_height <= swim_height)
                 && self.jumping_cooldown.load(SeqCst) == 0
             {

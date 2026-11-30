@@ -2133,6 +2133,12 @@ pub trait Mob: EntityBase + Send + Sync {
 
     fn on_jump_from_ground(&self) {}
 
+    /// Vanilla `jumpInLiquid`. Returns whether the mob did its own push instead of the
+    /// usual upward nudge.
+    fn jump_in_liquid(&self, _in_lava: bool) -> bool {
+        false
+    }
+
     fn travel_in_water(&self, caller: &dyn EntityBase, gravity: f64, falling: bool) {
         self.get_mob_entity()
             .living_entity
