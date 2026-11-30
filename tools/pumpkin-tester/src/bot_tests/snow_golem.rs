@@ -334,6 +334,24 @@ fn check_snow_formation_events(
     use pumpkin_data::Block;
     use pumpkin_util::math::vector3::Vector3;
 
+    // The four positions can straddle a chunk border, and a block in a chunk that has not
+    // loaded yet can neither be set nor carry snow.
+    {
+        let world = golem.get_entity().world.load();
+        let base = golem.get_entity().block_pos.load();
+        let loaded = || {
+            [base, base.west(), base.north(), base.west().north()]
+                .iter()
+                .all(|pos| world.level.is_chunk_loaded(&pos.chunk_position()))
+        };
+        for _ in 0..200 {
+            if loaded() {
+                break;
+            }
+            server.tick();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
     server.plugin_manager.register::<EntityBlockFormEvent, _>(
         hooks.clone(),
         EventPriority::Normal,

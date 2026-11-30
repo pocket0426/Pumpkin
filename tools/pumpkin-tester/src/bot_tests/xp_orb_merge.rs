@@ -55,7 +55,9 @@ pub fn run_xp_orb_merge_test(
     for (watcher, _) in &watchers {
         watcher.set_gamemode(GameMode::Spectator);
     }
-    let center = player.get_entity().pos.load().add_raw(14.0, 6.0, 0.0);
+    // Close to the player, where the chunks are certainly loaded and ticking.
+    super::wait_for_neighbour_chunks(server, &world, player.get_entity().block_pos.load())?;
+    let center = player.get_entity().pos.load().add_raw(2.0, 3.0, 0.0);
     let (before, _, _) = orbs_near(&world, center);
     if before != 0 {
         return Err(format!(

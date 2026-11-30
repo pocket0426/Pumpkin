@@ -50,6 +50,8 @@ fn wait_for_neighbour_chunks(
             return Ok(());
         }
         server.tick();
+        // Chunks are generated on other threads: ticking alone does not give them time.
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     Err(format!("The chunks around {origin:?} never loaded"))
 }
@@ -125,6 +127,8 @@ pub async fn run_bot_tests(
     hoglin_brain::run_hoglin_brain_test(server, summary_lines)?;
     crate::progress("guardian_beam");
     guardian_beam::run_guardian_beam_test(server, summary_lines)?;
+    crate::progress("slime_chase");
+    slime_chase::run_slime_chase_test(server, summary_lines)?;
 
     crate::progress("polar_bear");
     polar_bear::run_polar_bear_defense_test(server, &bot1, summary_lines)?;
@@ -151,5 +155,6 @@ pub async fn run_bot_tests(
 mod allay;
 mod guardian_beam;
 mod hoglin_brain;
+mod slime_chase;
 mod vex_charge;
 mod xp_orb_merge;
