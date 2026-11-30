@@ -3451,6 +3451,9 @@ impl LivingEntity {
                 && let Some(direct_attacker) = source
                 && direct_attacker.get_living_entity().is_some()
             {
+                if let Some(attacker) = direct_attacker.get_mob() {
+                    attacker.blocked_by_item(caller);
+                }
                 let disable_seconds =
                     if direct_attacker.get_entity().entity_type == &EntityType::WARDEN {
                         5.0
